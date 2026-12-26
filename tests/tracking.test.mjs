@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import * as T from '../scripts/tracking.mjs';
 
 const MARK = 'decision' + ':'; // built in pieces so this file does not itself carry code markers
+process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json'); // never read this machine's real groups
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fresh = () => { const p = fs.mkdtempSync(path.join(os.tmpdir(), 'ndt-')); const dir = path.join(p, 'documentation'); T.init(dir); return { root: p, dir }; };
 const fill = (file, sections) => {
@@ -195,7 +196,7 @@ test('Claude Code stop hook: silent without documentation, blocks on stale recor
 });
 
 test('CLI works when run through a symlinked skill folder', () => {
-  const link = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ndt-link-')), 'noni-documentation-tracking');
+  const link = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ndt-link-')), 'docdd');
   fs.symlinkSync(ROOT, link);
   const r = spawnSync('node', [path.join(link, 'scripts', 'tracking.mjs'), 'now'], { encoding: 'utf8' });
   assert.match(r.stdout.trim(), T.ISO);
@@ -245,20 +246,20 @@ test('C002-1: a documentation/ folder without the marker is not a record; hook a
   fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'index.md'), '# User guide');
   const r = T.check(dir);
   assert.equal(r.code, 2);
-  assert.match(r.problems[0], /not a noni-documentation-tracking record/);
+  assert.match(r.problems[0], /not a docdd record/);
   assert.equal(fs.existsSync(path.join(dir, 'check-log.jsonl')), false, 'nothing written into a foreign folder');
   execFileSync('git', ['init', '-q'], { cwd: root });
   const hook = path.join(ROOT, 'adapters', 'claude-code', 'stop-hook.mjs');
   const out = spawnSync('node', [hook], { input: JSON.stringify({ cwd: root }), encoding: 'utf8' });
   assert.equal(out.stdout, '');
-  assert.match(T.status(dir), /not a noni-documentation-tracking record/);
+  assert.match(T.status(dir), /not a docdd record/);
 });
 
 test('C002-1/7: init writes the schema marker; a v0.1 record is schema 1 until upgrade', () => {
   const { dir } = fresh();
   assert.equal(T.recordInfo(dir).schema, 2);
   const readme = path.join(dir, 'README.md');
-  fs.writeFileSync(readme, fs.readFileSync(readme, 'utf8').replace(/^<!--.*-->\n/, ''));
+  fs.writeFileSync(readme, fs.readFileSync(readme, 'utf8').replace(/^<!--.*-->\n/, '').replace('the docdd skill', 'the noni-documentation-tracking skill'));
   assert.deepEqual(T.recordInfo(dir), { schema: 1, since: null });
   assert.match(T.status(dir), /schema: 1 \(run upgrade/);
   T.upgrade(dir);
@@ -269,7 +270,7 @@ test('C002-1/7: init writes the schema marker; a v0.1 record is schema 1 until u
 test('C002-7: upgrade keeps old items under old rules; new items get the new rules', () => {
   const { dir } = fresh();
   const readme = path.join(dir, 'README.md');
-  fs.writeFileSync(readme, fs.readFileSync(readme, 'utf8').replace(/^<!--.*-->\n/, ''));
+  fs.writeFileSync(readme, fs.readFileSync(readme, 'utf8').replace(/^<!--.*-->\n/, '').replace('the docdd skill', 'the noni-documentation-tracking skill'));
   const old = T.create(dir, 'decision', 'Old choice');
   fill(old, { Question: 'Q?', 'Option A': 'a', 'Option B': 'b' });
   fs.writeFileSync(old, fs.readFileSync(old, 'utf8').replace(/proposed: .*/, 'proposed: 2026-01-01T10:00:00+01:00'));

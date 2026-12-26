@@ -1,7 +1,7 @@
 {{marker}}
 # Documentation
 
-The build record of this project, kept with the noni-documentation-tracking skill since {{created}}.
+The build record of this project, kept with the docdd skill since {{created}}.
 
 - `state-report-<date>-<hhmm>.md`: dated snapshots. The newest is the place to start.
 - `iterations/`: one file per iteration: goal, steps, state, decisions, risks, challenges, bottlenecks, proposals, evidence.
