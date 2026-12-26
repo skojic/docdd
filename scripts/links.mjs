@@ -14,10 +14,13 @@ const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { retu
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 export const inside = (p, root) => p === root || p.startsWith(root + path.sep);
 // "Shop go-to-market" is cited as shop-go-to-market:path
-export const projectName = (root) => path.basename(root).toLowerCase().replace(/[^\w.-]+/g, '-');
+const clean = (name) => name.toLowerCase().replace(/[^\w.-]+/g, '-');
+export const projectName = (root) => clean(path.basename(root));
 
-export function git(cwd, ...args) {
-  try { return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 }); } catch { return null; }
+export const git = (cwd, ...args) => gitWith('', cwd, ...args);
+// The same with text on standard input. null when git fails or finds nothing.
+export function gitWith(input, cwd, ...args) {
+  try { return execFileSync('git', args, { cwd, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 }); } catch { return null; }
 }
 
 // Every working folder of a project: the one in the main checkout first, then those in git worktrees.
@@ -37,11 +40,8 @@ export function checkouts(project) {
 // True when a file of the project is on one of its branches, checked out or not.
 export function onBranch(project, file) {
   const refs = (git(project, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean);
-  if (!refs.length) return false;
-  try {
-    const out = execFileSync('git', ['cat-file', '--batch-check'], { cwd: project, encoding: 'utf8', input: refs.map((r) => `${r}:./${file.replace(/\/$/, '')}\n`).join(''), stdio: ['pipe', 'pipe', 'ignore'] });
-    return / (?:blob|tree) /.test(out);
-  } catch { return false; }
+  const out = refs.length ? gitWith(refs.map((r) => `${r}:./${file.replace(/\/$/, '')}\n`).join(''), project, 'cat-file', '--batch-check') : '';
+  return / (?:blob|tree) /.test(out || '');
 }
 
 function members(pattern) {
@@ -55,31 +55,32 @@ function members(pattern) {
     .map(real);
 }
 
-// The group that holds cwd, or null:
-//   projects  the main folder of every member present on this machine
-//   here      the member cwd belongs to; place: that member's folder in the checkout cwd is in
-//   expects   whether a name could be a member, present or not
+// The projects linked to cwd, or null when it is in no group:
+//   projects   the main folder of every member present on this machine, of all groups cwd belongs to
+//   here       the member cwd belongs to; place: that member's folder in the checkout cwd is in
+//   recordOf   the project that holds the shared record for a member
+//   expects    whether a name could be a member, present or not
 export function groupOf(cwd) {
   let config;
   try { config = JSON.parse(fs.readFileSync(process.env.DOCDD_LINKS || path.join(os.homedir(), '.claude', 'linked-projects.json'), 'utf8')); } catch { return null; }
   const at = real(cwd);
   const top = git(at, 'rev-parse', '--show-toplevel')?.trim();
   const rel = top ? path.relative(real(top), at) : '';
+  const groups = (config.groups || []).map((g) => {
+    const patterns = [...(g.projects || []), ...(g.record ? [g.record] : [])];
+    return { name: g.name, patterns, record: g.record ? real(expand(g.record)) : null, projects: [...new Set(patterns.flatMap(members))].sort() };
+  });
   // The same folder in the main checkout first: a worktree belongs to its project, also when it lies inside another folder of it.
-  const spots = [...(top ? checkouts(top).map((c) => path.join(c, rel)) : []), at];
-  for (const g of config.groups || []) {
-    const patterns = g.projects || [];
-    const projects = [...new Set(patterns.flatMap(members))].sort();
-    for (const spot of spots) {
-      const here = projects.filter((p) => inside(spot, p)).sort((a, b) => b.length - a.length)[0];
-      if (!here) continue;
-      const up = path.relative(spot, here); // '' or ../..
-      const expects = (name) => patterns.some((p) => {
-        const n = projectName(p.replace(/\*$/, ''));
-        return p.endsWith('*') ? name.toLowerCase().startsWith(n.replace(/-$/, '')) : name.toLowerCase() === n;
-      });
-      return { name: g.name, record: g.record ? real(expand(g.record)) : here, projects, here, place: path.join(at, up), expects };
-    }
+  for (const spot of [...(top ? checkouts(top).map((c) => path.join(c, rel)) : []), at]) {
+    const here = groups.flatMap((g) => g.projects).filter((p) => inside(spot, p)).sort((a, b) => b.length - a.length)[0];
+    if (!here) continue;
+    const mine = groups.filter((g) => g.projects.includes(here));
+    const recordOf = (project) => mine.find((g) => g.record && g.projects.includes(project))?.record || here;
+    const expects = (name) => mine.flatMap((g) => g.patterns).some((p) => {
+      const last = path.basename(p);
+      return last.endsWith('*') ? name.toLowerCase().startsWith(clean(last.slice(0, -1))) : name.toLowerCase() === clean(last);
+    });
+    return { name: mine.map((g) => g.name).join(', '), record: recordOf(here), recordOf, projects: [...new Set(mine.flatMap((g) => g.projects))].sort(), here, place: path.join(at, path.relative(spot, here)), expects };
   }
   return null;
 }

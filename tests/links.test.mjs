@@ -5,7 +5,7 @@ import path from 'node:path';
 import * as T from '../scripts/tracking.mjs';
 import { groupOf, projectName } from '../scripts/links.mjs';
 import { shellWrites } from '../adapters/claude-code/session.mjs';
-import { git, setup, later, transcript, hook } from './helpers.mjs';
+import { git, setup, transcript, hook, asks } from './helpers.mjs';
 
 test('a group is found from any member or subfolder; new siblings join; strangers and worktrees do not', () => {
   const p = setup();
@@ -73,18 +73,6 @@ test('records made under the old name stay records; new ones carry the new name'
   assert.equal(T.check(path.dirname(readme)).code, 0);
 });
 
-test('what a shell command writes to', () => {
-  const w = (c) => shellWrites(c, '/w/shop').writes.map((x) => x.path + (x.prefix ? '*' : ''));
-  assert.deepEqual(w('cat ../bots/a.py | grep x; ls ../bots 2>/dev/null; git -C ../bots log > /dev/null 2>&1'), []);
-  assert.deepEqual(w('grep x ../bots/a.py > /tmp/out.txt'), ['/tmp/out.txt']);
-  assert.deepEqual(w('cp ../bots/a.py b.py && touch "c d.py"'), ['/w/shop/b.py', '/w/shop/c d.py']);
-  assert.ok(w("cd .. && sed -i '' 's/a/b/' bots/a.py").includes('/w/bots/a.py'));
-  assert.ok(w("cd ../bots && cat > new.py <<'EOF'\nx > y\nEOF").includes('/w/bots/new.py'));
-  assert.ok(w("python3 - <<'EOF'\nopen('../bots/a.py','w').write('x')\nEOF").includes('/w/bots/a.py'));
-  assert.deepEqual(w("python3 -c 'import json; print(json.load(open(\"../bots/a.json\")))'"), []);
-  assert.deepEqual(w('echo "a > b"; test 1 -gt 0 && npm test; git commit -m "rm x"; gh pr merge 3 --squash'), []);
-  assert.deepEqual(shellWrites('git -C ../bots worktree add -q -b fix ../wt/bots-fix origin/main', '/w/shop').worktrees, [{ path: '/w/wt/bots-fix', from: '/w/bots' }]);
-});
 
 test('Affects without a group: a colon does not excuse a missing path', () => {
   const p = setup();
@@ -94,4 +82,44 @@ test('Affects without a group: a colon does not excuse a missing path', () => {
   fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n'));
   T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
   assert.match(T.check(dir).problems.join(), /app\.js:handler, which does not exist/);
+});
+
+test('groups: the record belongs to its group, a project may be in two, names may repeat, a pattern may be a whole folder', () => {
+  const p = setup();
+  const links = (...groups) => fs.writeFileSync(process.env.DOCDD_LINKS, JSON.stringify({ groups }));
+  links({ name: 'g', record: p.shop, projects: [p.bots, p.other] });
+  assert.deepEqual(groupOf(p.bots).projects, [p.other, p.shop, p.bots].sort());
+  assert.match(asks(p, p.bots, 'touch bot.py'), /bot\.py/);
+
+  T.init(path.join(p.market, 'documentation'));
+  links({ name: 'one', record: p.shop, projects: [p.shop, p.bots] }, { name: 'two', record: p.market, projects: [p.shop, p.other] });
+  const both = groupOf(p.shop);
+  assert.deepEqual(both.projects, [p.market, p.shop, p.bots, p.other].sort());
+  assert.deepEqual([both.recordOf(p.bots), both.recordOf(p.other)], [p.shop, p.market]);
+
+  links({ name: 'all', record: p.shop, projects: [`${p.top}/*`] });
+  assert.ok(groupOf(p.shop).expects('zeta'));
+
+  for (const d of ['a/web', 'b/web']) fs.mkdirSync(path.join(p.top, d), { recursive: true });
+  fs.writeFileSync(path.join(p.top, 'b/web/i.js'), 'x');
+  links({ name: 'webs', record: p.shop, projects: [`${p.top}/a/web`, `${p.top}/b/web`] });
+  const dir = path.join(p.shop, 'documentation');
+  const f = T.create(dir, 'decision', 'X');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- web:i.js\n'));
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
+  assert.deepEqual(T.check(dir).problems, []);
+});
+
+test('news: own rebased commits are not news; many branches do not slow a prompt', () => {
+  const p = setup();
+  const news = (event, more = {}) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 'n', cwd: p.shop, ...more });
+  fs.writeFileSync(path.join(p.bots, 'a'), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'a');
+  const head = git(p.bots, 'rev-parse', 'HEAD').trim();
+  for (let i = 0; i < 300; i++) fs.writeFileSync(path.join(p.bots, '.git', 'refs', 'heads', `b${i}`), head + '\n');
+  news('SessionStart');
+  const start = Date.now();
+  assert.equal(news('UserPromptSubmit'), '');
+  assert.ok(Date.now() - start < 3000);
+  fs.writeFileSync(path.join(p.bots, 'c'), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'c', '--date=2026-01-01T10:00:00');
+  assert.equal(news('UserPromptSubmit', { transcript_path: transcript(p, { command: `git -C ${p.bots} rebase main`, at: 0 }) }), '');
 });

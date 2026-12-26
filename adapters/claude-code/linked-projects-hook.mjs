@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { groupOf, git, projectName } from '../../scripts/links.mjs';
+import { groupOf, git, gitWith, projectName } from '../../scripts/links.mjs';
 import { recordInfo, openIterations } from '../../scripts/tracking.mjs';
 import { sessionCalls, committedAt } from './session.mjs';
 
@@ -26,7 +26,7 @@ try { seen = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first 
 
 const others = group.projects.filter((p) => p !== group.here);
 const lines = (out) => (out || '').split('\n').filter(Boolean);
-const commits = (project, ...range) => lines(git(project, 'log', '--branches', '--no-merges', '--format=%at%x09%s', ...range, '--', '.'))
+const commits = (project, ...range) => lines(git(project, 'log', '--branches', '--no-merges', '--format=%ct%x09%s', ...range, '--', '.'))
   .map((l) => { const [at, subject] = l.split('\t'); return { at: at * 1000, subject }; });
 // Where the branches are now. New commits are those no branch had at an earlier look, so deleting a branch is no news.
 const tips = Object.fromEntries(others.map((p) => [p, lines(git(p, 'for-each-ref', '--format=%(objectname)', 'refs/heads'))]));
@@ -49,8 +49,9 @@ if (start || !seen) {
   let session = null;
   for (const p of others) {
     if (!seen[p]) { seen[p] = []; continue; } // joined the group after the first look
-    const known = seen[p].filter((sha) => git(p, 'cat-file', '-e', `${sha}^{commit}`) !== null);
-    if (tips[p].every((sha) => known.includes(sha))) continue;
+    if (tips[p].every((sha) => seen[p].includes(sha))) continue;
+    // Git forgets deleted branches after a while; asking about a forgotten commit would fail.
+    const known = lines(gitWith(seen[p].join('\n'), p, 'cat-file', '--batch-check')).filter((l) => / commit /.test(l)).map((l) => l.split(' ')[0]);
     session ||= sessionCalls(input.transcript_path, input.cwd || process.cwd());
     const fresh = commits(p, '-50', '--not', ...known).filter((c) => !committedAt(session.calls, c.at));
     if (fresh.length) out.push(`- ${projectName(p)} (${p}):`, ...fresh.slice(0, 5).map(show));

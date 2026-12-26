@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { check, recordInfo, walkProject, parseCodeMap, openIterations, isIgnoredPath } from '../../scripts/tracking.mjs';
-import { groupOf, git, projectName, checkouts, inside } from '../../scripts/links.mjs';
+import { groupOf, git, gitWith, projectName, checkouts, inside } from '../../scripts/links.mjs';
 import { sessionCalls } from './session.mjs';
 
 const chunks = [];
@@ -23,6 +23,7 @@ try { input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catc
 if (input.stop_hook_active) process.exit(0);
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 const docs = (p) => path.join(p, 'documentation');
 const hasRecord = (p) => !!p && fs.existsSync(docs(p)) && !!recordInfo(docs(p));
 
@@ -34,7 +35,7 @@ const place = [cwd, top && real(top)].find(hasRecord) || group?.place || (top ? 
 // ---------- the projects and the record that owns each ----------
 const own = { name: projectName(group?.here || checkouts(place)[0]), folders: [...new Set([place, ...checkouts(place)])] };
 const projects = [own, ...(group?.projects || []).filter((p) => p !== group.here && !own.folders.includes(p)).map((p) => ({ name: projectName(p), folders: checkouts(p) }))];
-for (const p of projects) p.record = p.folders.some(hasRecord) ? p : projects.find((o) => o.folders.includes(group?.record) && o.folders.some(hasRecord));
+for (const p of projects) p.record = p.folders.some(hasRecord) ? p : projects.find((o) => group && o.folders.includes(group.recordOf(p === own ? group.here : p.folders[0])) && o.folders.some(hasRecord));
 if (!projects.some((p) => p.record)) process.exit(0);
 
 // ---------- (c) what this session wrote, and whether it recorded it afterwards ----------
@@ -42,26 +43,28 @@ const { calls, worktrees } = sessionCalls(input.transcript_path, cwd);
 // The project and folder a written path lies in; the deepest folder wins, as a worktree may lie inside a checkout.
 function locate({ path: p, prefix }) {
   const places = projects.flatMap((project) => project.folders.map((folder) => ({ project, folder })));
-  // Worktrees that were removed after the merge: known from the command that made them, else from the
-  // name <project>-<branch>.
+  // Worktrees that were removed after the merge: known from the command that made them, else by their place,
+  // a folder in worktrees/ or .worktrees/, inside the project or named <project>-<branch>.
   for (const w of worktrees) {
     const project = places.find((x) => inside(w.from, x.folder))?.project;
     if (project && !places.some((x) => x.folder === w.path)) places.push({ project, folder: w.path });
   }
+  const segments = p.split(path.sep);
+  const n = segments.findIndex((x, i) => /^\.?worktrees$/.test(x) && i + 2 < segments.length && !fs.existsSync(segments.slice(0, i + 2).join(path.sep))) + 1;
+  if (n > 0) {
+    const folder = segments.slice(0, n + 1).join(path.sep);
+    const project = places.filter((x) => inside(folder, x.folder)).sort((a, b) => b.folder.length - a.folder.length)[0]?.project
+      || [...projects].sort((a, b) => b.name.length - a.name.length).find((x) => projectName(segments[n]).startsWith(`${x.name}-`));
+    if (project && !places.some((x) => x.folder === folder)) places.push({ project, folder });
+  }
   const found = places.filter((x) => inside(p, x.folder)).sort((a, b) => b.folder.length - a.folder.length)[0];
   if (found) return [{ ...found, file: path.relative(found.folder, p) }];
-  if (prefix) return places.filter((x) => x.folder.startsWith(p)).map((x) => ({ ...x, file: '' }));
-  const segments = p.split(path.sep);
-  for (const project of [...projects].sort((a, b) => b.name.length - a.name.length)) {
-    const i = segments.findIndex((s, n) => projectName(s).startsWith(`${project.name}-`) && !fs.existsSync(segments.slice(0, n + 1).join(path.sep)));
-    if (i > 0) return [{ project, folder: segments.slice(0, i + 1).join(path.sep), file: segments.slice(i + 1).join(path.sep) }];
-  }
-  return [];
+  return prefix ? places.filter((x) => x.folder.startsWith(p)).map((x) => ({ ...x, file: '' })) : [];
 }
 const pending = new Map(projects.map((p) => [p, new Set()]));
 const recorded = new Map(); // project with a record → folder of the copy this session wrote last, and when
 for (const call of calls) {
-  const wrote = call.writes.flatMap(locate);
+  const wrote = call.writes.flatMap((w) => locate(w).filter((x) => !w.guess || !fs.existsSync(x.folder) || isFile(w.path)));
   for (const { project, file } of wrote) {
     if (project.record === project && inside(file, 'documentation')) continue;
     if (isIgnoredPath(file) || /^\.(?:DS_Store|env(?:\..*)?|dev\.vars(?:\..*)?)$/.test(path.basename(file))) continue; // local files, never work
@@ -77,6 +80,13 @@ for (const call of calls) {
     recorded.set(project, { folder, at: call.to });
     for (const p of projects) if (p.record === project) pending.get(p).clear();
   }
+}
+
+// Files git ignores (logs, local state) are not work.
+for (const [project, files] of pending) {
+  const names = [...files].filter((f) => f !== '.');
+  const ignored = names.length ? gitWith(names.join('\0'), project.folders[0], 'check-ignore', '-z', '--stdin') : '';
+  for (const f of (ignored || '').split('\0')) files.delete(f);
 }
 
 // ---------- (b) uncommitted files newer than the record ----------

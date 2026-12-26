@@ -21,7 +21,7 @@ test('stop: worktrees count for their project, also after they are removed', () 
   assert.match(asks(p, wt, 'touch bot.py'), /shop-bots:bot\.py/);
   git(p.bots, 'worktree', 'remove', wt);
   assert.match(asks(p, p.shop, add, { file: `${wt}/bot.py` }), /shop-bots:bot\.py/, 'known from the command');
-  assert.match(asks(p, p.shop, { file: path.join(p.top, 'work', 'shop-bots-fix', 'bot.py') }), /shop-bots:bot\.py/, 'known from the name');
+  assert.match(asks(p, p.shop, { file: path.join(p.top, '.worktrees', 'shop-bots-fix', 'bot.py') }), /shop-bots:bot\.py/, 'known from the name');
 
   git(p.shop, 'add', '.'); git(p.shop, 'commit', '-q', '-m', 'record');
   const rec = path.join(p.top, 'work', 'record');
