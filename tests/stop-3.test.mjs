@@ -100,3 +100,42 @@ test('a mistake in the group list: named at the start, and nothing else breaks',
     assert.match(hook('linked-projects-hook.mjs', { hook_event_name: 'SessionStart', session_id: 'w', cwd: p.shop }), says);
   }
 });
+
+test('news: the commit of another session during an own commit or pull is shown; the own one is not', () => {
+  const p = setup();
+  const news = (result, command) => {
+    const f = transcript(p, { command, at: 0 });
+    fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('"is_error":false', `"is_error":false,"content":${JSON.stringify(result)}`));
+    return hook('linked-projects-hook.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 'o', cwd: p.shop, transcript_path: f });
+  };
+  const commit = (name) => { git(p.bots, 'commit', '-q', '--allow-empty', '-m', name); fs.writeFileSync(path.join(p.bots, name), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', name); return git(p.bots, 'rev-parse', '--short', 'HEAD').trim(); };
+  commit('start'); news('', 'ls');
+  commit('theirs');
+  assert.match(news('', `git -C ${p.bots} pull`), /theirs/);
+  commit('theirs2'); const own = commit('own');
+  const out = news(`[main ${own}] own\n 1 file changed`, `cd ${p.bots} && npm test && git commit -F msg`);
+  assert.ok(out.includes('theirs2') && !/ own$/m.test(out), out);
+});
+
+test('hooks survive a locked folder in the list, signed commits and a state folder that cannot be written', () => {
+  const p = setup();
+  const start = () => hook('linked-projects-hook.mjs', { hook_event_name: 'SessionStart', session_id: 's', cwd: p.shop });
+  const locked = path.join(p.top, 'locked');
+  fs.mkdirSync(locked); fs.chmodSync(locked, 0);
+  fs.writeFileSync(process.env.DOCDD_LINKS, JSON.stringify({ groups: [{ name: 'x', record: p.other, projects: [`${locked}/*`] }, { name: 'shop', record: p.shop, projects: [`${p.top}/shop*`] }] }));
+  try {
+    assert.match(start(), /cannot list .*locked[\s\S]*shop-bots/);
+    assert.equal(T.check(path.join(p.shop, 'documentation')).code, 0);
+    assert.match(asks(p, p.shop, `touch ${p.bots}/bot.py`), /bot\.py/);
+  } finally { fs.chmodSync(locked, 0o700); }
+
+  const key = path.join(p.top, 'key');
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
+  git(p.bots, 'config', 'log.showSignature', 'true'); git(p.bots, 'config', 'gpg.format', 'ssh'); git(p.bots, 'config', 'user.signingkey', key);
+  git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-S', '-m', 'signed');
+  assert.match(start(), / signed$/m);
+
+  fs.writeFileSync(path.join(p.top, 'file'), 'x');
+  process.env.DOCDD_STATE = path.join(p.top, 'file', 'state');
+  assert.match(start(), /shop-bots[\s\S]*cannot be written/);
+});

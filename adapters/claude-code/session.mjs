@@ -6,11 +6,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { inside } from '../../scripts/links.mjs';
+import { inside, projectName } from '../../scripts/links.mjs';
 
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const RECORD_COMMANDS = /^(?:init|upgrade|new|step|finish|decide|supersede|answer|risk|proposal|report)$/;
-const real = (p) => {
+export const real = (p) => {
   try { return fs.realpathSync.native(p); } catch { /* removed, or not there yet: resolve the part that exists */ }
   const up = path.dirname(p);
   return up === p ? p : path.join(real(up), path.basename(p));
@@ -47,7 +47,7 @@ export const NOWHERE = '/unknown-folder'; // where a command is after `cd` to a 
 //              the name; guess a file an inline script names, which it may only read
 //   worktrees  git worktrees it adds, { path, from }
 //   records    folders in which it wrote a docdd record with tracking.mjs; NOWHERE when the text does not tell
-//   commits    folders in which it made commits
+//   commits    commits it makes, { folder, subject }; the subject is '' when the text does not tell
 export function shellWrites(command, start, known = []) {
   const { parts, bodies } = parse(command);
   let cwd = start;
@@ -129,11 +129,16 @@ export function shellWrites(command, start, known = []) {
       if (g[0] === 'worktree' && g[1] === 'add') {
         const to = g.slice(2).filter((x, i, l) => !x.startsWith('-') && !/^-[bB]$/.test(l[i - 1] || ''))[0];
         worktrees.push(...(to ? at(to) : []).filter((t) => !t.cut).map((t) => ({ path: t.path, from: cwd })));
-      } else if (/^(?:commit|merge|rebase|cherry-pick|revert|am|pull)$/.test(g[0] || '')) commits.push(cwd);
+      } else if (/^(?:commit|merge|rebase|cherry-pick|revert|am|pull)$/.test(g[0] || '')) {
+        const i = g.findIndex((x) => /^(?:-[a-zA-Z]*m|--message)$/.test(x));
+        const text = i > 0 ? values(g[i + 1] || '')[0] || '' : g.find((x) => x.startsWith('--message='))?.slice(10) || '';
+        const here = text.match(/<<HEREDOC(\d+)/);
+        commits.push({ folder: cwd, subject: (here ? bodies[here[1]] || '' : text).trim().split('\n')[0] });
+      }
       else if (g[0] === 'apply') add('.');
       else if (/^(?:mv|rm)$/.test(g[0] || '')) g.slice(1).filter((x) => !x.startsWith('-')).forEach((x) => add(x));
       cwd = here;
-    } else if (tool === 'gh' && args[0] === 'pr' && args[1] === 'merge') commits.push(cwd);
+    } else if (tool === 'gh' && args[0] === 'pr' && args[1] === 'merge') commits.push({ folder: cwd, subject: '' });
     else if (tool === 'patch' && !args.length) add('.');
     else if (/^(?:cp|mv|ln|install)$/.test(tool) && rest.some((x) => /^(?:-t|--target-directory)/.test(x))) { // the target comes first
       const i = rest.findIndex((x) => /^(?:-t|--target-directory)/.test(x));
@@ -181,7 +186,8 @@ function transcripts(file) {
   return texts.join('\n');
 }
 
-// The session's calls in time order: { writes, records, commits, from, to }. records and commits are folders.
+// The session's calls in time order: { writes, records, commits, made, from, to }. records are folders; made
+// holds the hashes git printed for new commits: `[main 1a2b3c4] subject`.
 export function sessionCalls(transcript, startCwd) {
   const calls = [];
   const worktrees = [];
@@ -198,6 +204,8 @@ export function sessionCalls(transcript, startCwd) {
         const call = byId.get(c.tool_use_id);
         call.to = time;
         call.failed = !!c.is_error;
+        const said = typeof c.content === 'string' ? c.content : (Array.isArray(c.content) ? c.content : []).map((x) => x?.text || '').join('\n');
+        if (call.commits.length) call.made = [...said.matchAll(/^\[[^\]\n]* ([0-9a-f]{7,40})\]/gm)].map((m) => m[1]);
         if (call.failed && call.file) call.writes = []; // a refused edit changed nothing; a failed command may have
       }
       if (c.type !== 'tool_use') continue;
@@ -205,14 +213,14 @@ export function sessionCalls(transcript, startCwd) {
       const command = typeof c.input?.command === 'string' ? c.input.command : '';
       const file = FILE_TOOLS.has(c.name) ? c.input?.file_path || c.input?.notebook_path : '';
       if (!file && !command) continue;
-      const call = { file: !!file, from: time, to: time, failed: false, writes: [], records: [], commits: [] };
+      const call = { file: !!file, from: time, to: time, failed: false, writes: [], records: [], commits: [], made: [] };
       if (file) call.writes.push({ path: path.resolve(cwd, file) });
       else {
         let shell = { writes: [], worktrees: [], records: [], commits: [] };
         try { shell = shellWrites(command, cwd); } catch { /* a command it cannot read must not stop the hook */ }
         call.writes = shell.writes;
         call.records = shell.records.map(real);
-        call.commits = shell.commits.map(real);
+        call.commits = shell.commits.map((x) => ({ ...x, folder: real(x.folder) }));
         worktrees.push(...shell.worktrees.map((w) => ({ path: real(w.path), from: real(w.from) })));
       }
       call.writes = call.writes.map((w) => ({ ...w, path: w.path.endsWith(path.sep) ? real(w.path) + path.sep : real(w.path) }));
@@ -223,8 +231,32 @@ export function sessionCalls(transcript, startCwd) {
   return { calls: calls.sort((a, b) => a.from - b.from), worktrees };
 }
 
-// True when the session was committing in one of these folders, or in a worktree made from one, at time t.
-export const committedAt = ({ calls, worktrees }, t, folders) => {
+// True when this session made the commit { hash, subject, at } in one of these folders, or in a worktree made
+// from one. Being busy there at the time is no proof, as others commit meanwhile: git must have printed the
+// hash, or the session's command must carry the same subject.
+export const madeBy = ({ calls, worktrees }, commit, folders) => {
   const all = [...folders, ...worktrees.filter((w) => folders.some((f) => inside(w.from, f))).map((w) => w.path)];
-  return calls.some((c) => t >= c.from - 2000 && t <= c.to + 2000 && c.commits.some((d) => all.some((f) => inside(d, f) || inside(f, d))));
+  return calls.some((c) => c.made.some((h) => commit.hash.startsWith(h))
+    || (commit.at >= c.from - 2000 && commit.at <= c.to + 2000 && c.commits.some((x) => x.subject && x.subject === commit.subject && all.some((f) => inside(x.folder, f) || inside(f, x.folder)))));
 };
+
+// The folder a session works for when its own is gone, as after a merged worktree is removed: the project the
+// worktree was made from, by the command, or by its place in .worktrees/<project>-<branch> or inside the project.
+export function homeOf(cwd, transcript) {
+  const at = real(cwd);
+  if (fs.existsSync(at)) return at;
+  const made = sessionCalls(transcript, at).worktrees.find((w) => inside(at, w.path) && fs.existsSync(w.from));
+  if (made) return made.from;
+  const segments = at.split(path.sep);
+  const n = segments.findLastIndex((x, i) => /^\.?worktrees$/.test(x) && i + 1 < segments.length);
+  let base = n > 0 ? segments.slice(0, n).join(path.sep) : path.dirname(at);
+  if (n > 0) {
+    let names = [];
+    try { names = fs.readdirSync(base); } catch { /* gone or not readable */ }
+    const name = projectName(segments[n + 1]);
+    const project = names.filter((x) => name.startsWith(`${projectName(x)}-`)).sort((a, b) => b.length - a.length)[0];
+    if (project) return path.join(base, project);
+  }
+  while (!fs.existsSync(base)) base = path.dirname(base);
+  return base;
+}

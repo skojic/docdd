@@ -18,10 +18,12 @@ export const inside = (p, root) => p === root || p.startsWith(root + path.sep);
 const clean = (name) => name.toLowerCase().replace(/[^\w.-]+/g, '-');
 export const projectName = (root) => clean(path.basename(root));
 
+// Git tells its own hooks which repository they run for; questions about other folders must not inherit that.
+export const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(?:DIR|WORK_TREE|IMPLICIT_WORK_TREE|INDEX_FILE|COMMON_DIR|PREFIX|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|GRAFT_FILE|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT)$/.test(k)));
 export const git = (cwd, ...args) => gitWith('', cwd, ...args);
 // The same with text on standard input. null when git fails or finds nothing.
 export function gitWith(input, cwd, ...args) {
-  try { return execFileSync('git', args, { cwd, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 }); } catch { return null; }
+  try { return execFileSync('git', args, { cwd, env: gitEnv(), encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 }); } catch { return null; }
 }
 
 // Every working folder of a project: the one in the main checkout first, then those in git worktrees.
@@ -38,19 +40,25 @@ export function checkouts(project) {
   return list.map((c) => path.join(c, path.relative(top, self))).filter((d) => d === self || isDir(d));
 }
 
-// True when a file of the project is on one of its branches, checked out or not.
+// True when a file of the project is on its main branch or on one not yet merged into it, checked out or not.
+// A merged branch that was left behind does not count: the file may be deleted since.
 export function onBranch(project, file) {
-  const refs = (git(project, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean);
+  const is = (ref) => !!ref && git(project, 'rev-parse', '--verify', '--quiet', ref) !== null;
+  const remote = git(project, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')?.trim();
+  const main = [remote?.replace('refs/remotes/origin/', 'refs/heads/'), remote, 'refs/heads/main', 'refs/heads/master', 'HEAD'].find(is);
+  if (!main) return false; // no commit yet
+  const refs = [main, ...(git(project, 'for-each-ref', '--format=%(refname)', `--no-merged=${main}`, 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean)];
   const out = refs.length ? gitWith(refs.map((r) => `${r}:./${file.replace(/\/$/, '')}\n`).join(''), project, 'cat-file', '--batch-check') : '';
   return / (?:blob|tree) /.test(out || '');
 }
 
+const list = (d) => { try { return fs.readdirSync(d); } catch { return null; } };
 function members(pattern) {
   const p = expand(pattern);
   if (!p.endsWith('*')) return isDir(p) ? [real(p)] : [];
   const parent = path.dirname(p), start = path.basename(p).slice(0, -1).toLowerCase();
   if (!isDir(parent)) return [];
-  return fs.readdirSync(parent).filter((n) => n.toLowerCase().startsWith(start)).map((n) => path.join(parent, n))
+  return (list(parent) || []).filter((n) => n.toLowerCase().startsWith(start)).map((n) => path.join(parent, n))
     // A linked git worktree (.git is a file) is another checkout of a member, not a project.
     .filter((d) => isDir(d) && !fs.lstatSync(d).isSymbolicLink() && !isFile(path.join(d, '.git')))
     .map(real);
@@ -67,7 +75,12 @@ export function readLinks() {
   const text = (x) => typeof x === 'string' && x !== '';
   const good = (g) => !!g && typeof g === 'object' && (g.projects === undefined || (Array.isArray(g.projects) && g.projects.every(text))) && (g.record === undefined || text(g.record)) && !!(g.projects || g.record);
   const bad = config.groups.flatMap((g, i) => (good(g) ? [] : [i + 1]));
-  return { groups: config.groups.filter(good), problem: bad.length ? `${file}: group ${bad.join(', ')} left out; each needs "projects" (a list of paths) and "record" (a path)` : '' };
+  const groups = config.groups.filter(good);
+  const locked = [...new Set(groups.flatMap((g) => g.projects || []).filter((p) => p.endsWith('*')).map((p) => path.dirname(expand(p))).filter((d) => isDir(d) && !list(d)))];
+  return { groups, problem: [
+    bad.length && `${file}: group ${bad.join(', ')} left out; each needs "projects" (a list of paths) and "record" (a path)`,
+    locked.length && `${file}: cannot list ${locked.join(', ')}`,
+  ].filter(Boolean).join('; ') };
 }
 
 // The projects linked to cwd, or null when it is in no group:

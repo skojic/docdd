@@ -14,8 +14,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { check, recordInfo, walkProject, parseCodeMap, openIterations, isIgnoredPath } from '../../scripts/tracking.mjs';
-import { groupOf, git, projectName, checkouts, inside } from '../../scripts/links.mjs';
-import { sessionCalls, NOWHERE } from './session.mjs';
+import { groupOf, git, gitEnv, projectName, checkouts, inside } from '../../scripts/links.mjs';
+import { sessionCalls, homeOf, real, NOWHERE } from './session.mjs';
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
@@ -23,11 +23,10 @@ let input = {};
 try { input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { process.exit(0); }
 if (input.stop_hook_active) process.exit(0);
 
-const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
 const docs = (p) => path.join(p, 'documentation');
 const hasRecord = (p) => !!p && fs.existsSync(docs(p)) && !!recordInfo(docs(p));
 
-const cwd = real(input.cwd || process.cwd());
+const cwd = homeOf(input.cwd || process.cwd(), input.transcript_path);
 const group = groupOf(cwd);
 const top = git(cwd, 'rev-parse', '--show-toplevel')?.trim();
 const place = [cwd, top && real(top)].find(hasRecord) || group?.place || (top ? real(top) : cwd);
@@ -53,7 +52,7 @@ function locate({ path: p, prefix }) {
     if (project && !places.some((x) => x.folder === w.path)) places.push({ project, folder: w.path });
   }
   const segments = p.split(path.sep);
-  const n = segments.findIndex((x, i) => /^\.?worktrees$/.test(x) && i + 2 < segments.length && !fs.existsSync(segments.slice(0, i + 2).join(path.sep))) + 1;
+  const n = segments.findIndex((x, i) => /^\.?worktrees$/.test(x) && i + 1 < segments.length && !fs.existsSync(segments.slice(0, i + 2).join(path.sep))) + 1;
   if (n > 0) {
     const folder = segments.slice(0, n + 1).join(path.sep);
     const project = places.filter((x) => inside(folder, x.folder)).sort((a, b) => b.folder.length - a.folder.length)[0]?.project
@@ -92,13 +91,20 @@ function recordTouched(call, folder) {
   return hit;
 }
 
+// Build output and local settings are no work, unless git tracks them.
+const LOCAL = /^\.(?:env|dev\.vars)(?!.*\.(?:example|sample|template)$)(?:\..*)?$/;
+const tracked = (folder, file) => !!(fs.existsSync(folder) && git(folder, 'ls-files', '--', file));
+const isWork = ({ project, folder, file }) => path.basename(file) !== '.DS_Store'
+  && ((!isIgnoredPath(file) && !LOCAL.test(path.basename(file))) || tracked(folder, file) || tracked(project.folders[0], file));
+
 const pending = new Map(projects.map((p) => [p, new Set()]));
 const recorded = new Map(); // project with a record → folder of the copy this session wrote last, and when
 for (const call of calls) {
   const wrote = call.writes.flatMap((w) => locate(w).filter((x) => changedBy(call, w, x)));
-  for (const { project, file } of wrote) {
+  for (const w of wrote) {
+    const { project, file } = w;
     if (project.record === project && inside(file, 'documentation')) continue;
-    if (isIgnoredPath(file) || /^\.(?:DS_Store|env(?:\..*)?|dev\.vars(?:\..*)?)$/.test(path.basename(file))) continue; // local files, never work
+    if (!isWork(w)) continue;
     pending.get(project).add(file || '.');
   }
   const notes = [
@@ -120,7 +126,7 @@ for (const call of calls) {
 for (const [project, files] of pending) {
   const ignored = (names) => {
     if (!names.length) return [];
-    const r = spawnSync('git', ['check-ignore', '-z', '--stdin'], { cwd: project.folders[0], input: names.join('\0'), encoding: 'utf8' });
+    const r = spawnSync('git', ['check-ignore', '-z', '--stdin'], { cwd: project.folders[0], env: gitEnv(), input: names.join('\0'), encoding: 'utf8' });
     if (r.status > 1 && names.length > 1) return names.flatMap((n) => ignored([n])); // one in a submodule spoils the whole question
     return r.status === 0 ? r.stdout.split('\0') : [];
   };

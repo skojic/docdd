@@ -74,7 +74,10 @@ test('where a command writes a docdd record', () => {
 });
 
 test('where a command commits', () => {
-  const c = (x) => run(x).commits;
+  const c = (x) => run(x).commits.map((y) => y.folder);
+  const subject = (x) => run(x).commits.map((y) => y.subject);
+  assert.deepEqual(subject('git commit -qam "one two" -m body; M=three; git commit --message=x; git commit -m "$M"; git commit -F f; git rebase main'), ['one two', 'x', 'three', '', '']);
+  assert.deepEqual(subject("git commit -q -m \"$(cat <<'E'\nfour\n\nbody\nE\n)\""), ['four']);
   assert.deepEqual(c('git -C ../bots commit -qm x; git -c a=b merge y; cd ../bots && gh pr merge 3 --squash'), ['/w/bots', '/w/shop', '/w/bots']);
   assert.deepEqual(c('grep -r commit docs; echo "git merge"; git log --merges; git status'), []);
 });

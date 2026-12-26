@@ -79,3 +79,20 @@ test('stop: other upper and lower case, submodules beside ignored files, project
   fs.writeFileSync(path.join(files, 'a.txt'), 'x');
   assert.match(answer(p, p.shop, `cd ${files} && patch -p1 < x`), /shop-files:/);
 });
+
+test('stop: sessions and steps in a worktree that was removed since', () => {
+  const p = setup();
+  const wt = path.join(p.top, '.worktrees', 'shop-fix');
+  assert.equal(answer(p, p.shop, { file: `${wt}/app.js` }, `cd ${wt} && ${STEP}`), '');
+  assert.match(answer(p, wt, { file: `${wt}/app.js` }), /app\.js/);
+  assert.match(answer(p, path.join(p.top, '.worktrees', 'shop-bots-x'), { file: `${p.top}/.worktrees/shop-bots-x/bot.py` }), /shop-bots:bot\.py/);
+  assert.equal(answer(p, path.join(p.top, 'gone', 'x'), 'ls'), '');
+});
+
+test('stop: tracked files count, whatever their name; local ones do not', () => {
+  const p = setup();
+  for (const f of ['build/gen.py', '.env.example', 'src/target/a.py']) { fs.mkdirSync(path.dirname(path.join(p.bots, f)), { recursive: true }); fs.writeFileSync(path.join(p.bots, f), 'x'); }
+  git(p.bots, 'add', '-f', '.'); git(p.bots, 'commit', '-q', '-m', 'start');
+  for (const f of ['build/gen.py', '.env.example', 'src/target/a.py']) assert.ok(answer(p, p.shop, { file: path.join(p.bots, f) }).includes(`shop-bots:${f}`), f);
+  for (const f of ['build/out.js', '.env', '.env.local', '.dev.vars', '.DS_Store']) assert.equal(answer(p, p.shop, { file: path.join(p.bots, f) }), '', f);
+});

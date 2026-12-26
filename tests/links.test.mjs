@@ -78,12 +78,13 @@ test('Affects without a group: a colon does not excuse a missing path', () => {
   const p = setup();
   const dir = path.join(p.shop, 'documentation');
   const f = T.create(dir, 'decision', 'X');
-  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n- main.tf:x\n- https://x.y/z\n- shop-bots:bot.py\n'));
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n- main.tf:x\n- shop.com:a.js\n- https://x.y/z\n- shop-bots:bot.py\n'));
   T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
   fs.writeFileSync(path.join(p.bots, 'bot.py'), 'x');
   fs.writeFileSync(process.env.DOCDD_LINKS, '{}');
   const problems = T.check(dir).problems.join();
   assert.match(problems, /app\.js:handler, which does not exist/);
+  assert.doesNotMatch(problems, /shop\.com/);
   assert.match(problems, /main\.tf:x/); assert.match(problems, /https:/);
   assert.match(T.check(dir).notes.join(), /not checked.*shop-bots:bot\.py/);
   assert.doesNotMatch(problems, /shop-bots/, 'a linked project cannot be checked without the group list');
@@ -115,7 +116,7 @@ test('groups: the record belongs to its group, a project may be in two, names ma
   assert.deepEqual(T.check(dir).problems, []);
 });
 
-test('news: own rebased commits are not news; many branches do not slow a prompt', () => {
+test('news: own commits are not news; many branches do not slow a prompt', () => {
   const p = setup();
   const news = (event, more = {}) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 'n', cwd: p.shop, ...more });
   fs.writeFileSync(path.join(p.bots, 'a'), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'a');
@@ -126,5 +127,20 @@ test('news: own rebased commits are not news; many branches do not slow a prompt
   assert.equal(news('UserPromptSubmit'), '');
   assert.ok(Date.now() - start < 3000);
   fs.writeFileSync(path.join(p.bots, 'c'), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'c', '--date=2026-01-01T10:00:00');
-  assert.equal(news('UserPromptSubmit', { transcript_path: transcript(p, { command: `git -C ${p.bots} rebase main`, at: 0 }) }), '');
+  assert.equal(news('UserPromptSubmit', { transcript_path: transcript(p, { command: `git -C ${p.bots} commit -q -m c --date=2026-01-01T10:00:00`, at: 0 }) }), '');
+});
+
+test('Affects: a deleted file is not excused by a merged branch; a git hook asks the right repository', () => {
+  const p = setup();
+  fs.writeFileSync(path.join(p.bots, 'new.py'), 'x'); fs.writeFileSync(path.join(p.bots, 'keep'), 'x');
+  git(p.bots, 'add', 'keep'); git(p.bots, 'commit', '-q', '-m', 'start');
+  git(p.bots, 'checkout', '-q', '-b', 'side'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'new'); git(p.bots, 'checkout', '-q', 'main');
+  const dir = path.join(p.shop, 'documentation');
+  const f = T.create(dir, 'decision', 'X');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- shop-bots:new.py\n'));
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
+  process.env.GIT_DIR = path.join(p.shop, '.git'); process.env.GIT_INDEX_FILE = path.join(p.shop, '.git', 'index');
+  try { assert.deepEqual(T.check(dir).problems, []); } finally { delete process.env.GIT_DIR; delete process.env.GIT_INDEX_FILE; }
+  git(p.bots, 'merge', '-q', '--no-ff', '-m', 'merge', 'side'); git(p.bots, 'rm', '-q', 'new.py'); git(p.bots, 'commit', '-q', '-m', 'gone');
+  assert.match(T.check(dir).problems.join(), /new\.py, which does not exist/);
 });
