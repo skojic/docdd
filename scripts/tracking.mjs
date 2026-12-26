@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// noni-documentation-tracking: the deterministic half of the skill.
+// docdd (documentation-driven development): the deterministic half of the skill.
 // The agent writes prose; this script writes ids, timestamps, human decisions,
 // the state report's compiled sections, and decides pass/fail.
 // No dependencies. Node 18+.
@@ -7,13 +7,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { groupOf, projectName } from './links.mjs';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATES = path.join(SKILL_DIR, 'assets', 'templates');
 
 export const SCHEMA = 2;
 export const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$/;
-const MARK = /<!--\s*noni-documentation-tracking schema:\s*(\d+)\s+since:\s*(\S+)\s*-->/;
+// Records made before the rename carry the old name, noni-documentation-tracking; both are valid.
+const MARK = /<!--\s*(?:docdd|noni-documentation-tracking) schema:\s*(\d+)\s+since:\s*(\S+)\s*-->/;
 const ITERATION_SECTIONS = ['Goal', 'Steps', 'Current state', 'Decisions', 'Risks', 'Challenges', 'Bottlenecks', 'Proposals for improvement', 'Evidence'];
 const DECISION_STATUS = ['proposed', 'accepted', 'rejected', 'superseded'];
 const RISK_STATUS = ['open', 'mitigated', 'accepted', 'closed'];
@@ -237,7 +239,7 @@ export function parsePoints(section) {
 
 // ---------- commands ----------
 function template(name) { return fs.readFileSync(path.join(TEMPLATES, name), 'utf8'); }
-const marker = (ts) => `<!-- noni-documentation-tracking schema: ${SCHEMA} since: ${ts} -->`;
+const marker = (ts) => `<!-- docdd schema: ${SCHEMA} since: ${ts} -->`;
 
 export function init(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -256,7 +258,7 @@ export function init(dir) {
 // Moves a record to the current schema. Adds the marker; never rewrites existing items.
 export function upgrade(dir) {
   const info = recordInfo(dir);
-  if (!info) throw new Error(`${dir} is not a noni-documentation-tracking record; run init`);
+  if (!info) throw new Error(`${dir} is not a docdd record; run init`);
   if (info.schema >= SCHEMA) return `${dir} is already at schema ${info.schema}`;
   const f = path.join(dir, 'README.md');
   const ts = now();
@@ -451,9 +453,18 @@ export function check(dir, source = 'cli') {
   const add = (where, what) => problems.push(`${where}: ${what}`);
   if (!fs.existsSync(dir)) return { code: 2, problems: [`${dir} does not exist; run init first`] };
   const info = recordInfo(dir);
-  if (!info) return { code: 2, problems: [`${dir} is not a noni-documentation-tracking record (its README.md carries no marker); run init, or upgrade for a v0.1 record`] };
+  if (!info) return { code: 2, problems: [`${dir} is not a docdd record (its README.md carries no marker); run init, or upgrade for a v0.1 record`] };
   const root = path.dirname(path.resolve(dir));
   const exists = (rel) => fs.existsSync(path.join(root, rel));
+  // "project:path" in Affects points into a linked project (scripts/links.mjs). Checked when that project is here.
+  const group = groupOf(root);
+  const affectsProblem = (p) => {
+    const m = p.match(/^([\w.-]+):(.+)$/);
+    if (!m || !group) return m || exists(p) ? '' : 'does not exist (mark a deleted path "(removed)")';
+    const target = group.projects.find((x) => projectName(x) === m[1].toLowerCase());
+    if (!target) return `names a project that is not linked (linked: ${group.projects.map(projectName).join(', ')})`;
+    return fs.existsSync(path.join(target, m[2])) ? '' : `does not exist in ${target} (mark a deleted path "(removed)")`;
+  };
   const pathCheck = (where, text) => {
     for (const t of pathRefs(text)) if (exists(t.split('/')[0]) && !exists(t)) add(where, `refers to path ${t}, which does not exist`);
   };
@@ -554,7 +565,10 @@ export function check(dir, source = 'cli') {
       }
       pathCheck(where, `${d.sections['Recommendation'] || ''}\n${d.sections['Consequences'] || ''}`);
     }
-    if (d.sections['Affects'] !== undefined) for (const p of affectsPaths(d.sections['Affects']).paths) if (!exists(p)) add(where, `Affects ${p}, which does not exist (mark a deleted path "(removed)")`);
+    if (d.sections['Affects'] !== undefined) for (const p of affectsPaths(d.sections['Affects']).paths) {
+      const problem = affectsProblem(p);
+      if (problem) add(where, `Affects ${p}, which ${problem}`);
+    }
   }
   for (const d of all.challenge) {
     const where = `challenges/${d.name}`;
@@ -723,7 +737,7 @@ function newestRecordChange(dir) {
 }
 export function status(dir) {
   const info = fs.existsSync(dir) ? recordInfo(dir) : null;
-  if (!info) return `${dir} is not a noni-documentation-tracking record; run init`;
+  if (!info) return `${dir} is not a docdd record; run init`;
   const its = listKind(dir, 'iteration');
   const reports = fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f)).sort();
   const lines = [];

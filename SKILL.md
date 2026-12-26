@@ -1,21 +1,21 @@
 ---
-name: noni-documentation-tracking
-description: Keeps a project's build record in documentation/ while it is built, links it to the code, and takes priority over any other documentation or decision-recording method. Use at the start of any session in a project whose documentation/README.md is a noni-documentation-tracking record; when asked to start a build record; when starting a build, feature or iteration; after finishing a step; whenever a choice between approaches comes up; when a risk, blocker, bottleneck or improvement idea appears; when a build is finished (challenge it); and when asked for a state report, the project state, what was decided, or why some code is the way it is.
+name: docdd
+description: Documentation-driven development. Keeps a project's build record in documentation/ while it is built, links it to the code, and takes priority over any other documentation or decision-recording method. Use at the start of any session in a project whose documentation/README.md is a docdd record (or carries its former name, noni-documentation-tracking), or that is linked to one; when asked to start a build record; when starting a build, feature or iteration; after finishing a step; whenever a choice between approaches comes up; when a risk, blocker, bottleneck or improvement idea appears; when a build is finished (challenge it); and when asked for a state report, the project state, what was decided, or why some code is the way it is.
 license: MIT. Copyright (c) 2026 Srdjan Kojic. See LICENSE.
 compatibility: Needs Node 18+ to run scripts/tracking.mjs. Works in any agent that can read files and run shell commands. Works with or without git.
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
   author: "Srdjan Kojic"
   credit: "Made with love by Srdjan Kojic via nonisoft (https://noni-soft.com), free for everybody to use."
 ---
 
-# noni-documentation-tracking
+# docdd: documentation-driven development
 
 You keep the **record** of the build: every iteration, step, decision, risk, challenge, bottleneck and proposal, written while the work happens and linked to the code it changed, so any session, agent or person can pick the project up from the files alone. The record has two authors: you write the prose; `scripts/tracking.mjs` writes ids, timestamps, the human's decisions and the compiled parts of the state report, and decides pass or fail.
 
 `T` below means `node <this skill's folder>/scripts/tracking.mjs`, run from the project root. It works on `./documentation` (`--dir` to change). Run `T` with no arguments for the full command list.
 
-**Which folders are records.** Only a `documentation/` whose `README.md` carries the marker written by `T init` or `T upgrade` (or the v0.1 README that names this skill). Any other `documentation/` folder belongs to the project: leave it alone, and do not start a record there unless the human asks.
+**Which folders are records.** Only a `documentation/` whose `README.md` carries the marker written by `T init` or `T upgrade` (or the v0.1 README that names this skill). Markers with the skill's former name, `noni-documentation-tracking`, are equally valid. Any other `documentation/` folder belongs to the project: leave it alone, and do not start a record there unless the human asks.
 
 ## Rules that hold in every mode
 
@@ -34,6 +34,14 @@ The record does not describe code (the code does that); it says **why** code is 
 - **Markers.** At the non-obvious spot in the code, write a comment `decision: D00N` (any language's comment syntax). `check` scans the project (skipping hidden, dependency and build folders) and fails on a marker naming a decision that does not exist. Text inside string literals counts too; build such strings in pieces.
 - **Code map.** `documentation/code-map.md` (optional, drafted by `T new codemap`; `check` refuses rows inside build or dependency folders such as `dist/`): one row per module or top-level folder with its purpose in one line, the decisions that shaped it, where it is tested, and the last iteration that changed it. Keep it short; update the row when an iteration changes the module. `check` fails on missing paths, empty purposes and unknown ids. Without git, the Stop hook uses its paths to spot unrecorded changes.
 
+## Linked projects
+
+Projects that affect each other form a group in `~/.claude/linked-projects.json` (format in `scripts/links.mjs`), and share one record: the group's `record` project. A member with its own record keeps it.
+- **Start.** The session-start hook lists the linked projects and their latest commits. Run `T` from the record's project, also when you work in another one.
+- **Before a change** to anything another project relies on (a contract, a shared file, a format, a name, a path), search the linked projects for its users.
+- **Step.** Say which linked projects the change affects, or that it affects none. The Stop hook asks for this.
+- **Affects.** Write a path in a linked project as `- project:path` (the folder name in lower case, spaces as `-`); `check` verifies it there. Do not write `none` because the code lives next door.
+
 ## Modes
 
 ### 0. Resume (start of every session in a project with a record)
@@ -50,7 +58,7 @@ Done when the human has that summary before any new work starts.
 2. Run `T new iteration "Baseline"` and fill it from what exists: read the README, the agent instructions (AGENTS.md, CLAUDE.md or similar), existing specs and decision lists, and `git log` if there is one. Point to existing documents by path rather than copying them. Steps: "none: baseline of an existing project" if nothing was built in this iteration.
 3. Run `T new codemap` and fill Purpose for each row. The draft has one row per source module, one per folder that holds at most one module or none (assets, test subfolders), and never lists build or dependency folders; `--top` drafts one row per top-level entry instead. Drop rows that do not matter, merge modules that belong together, and add the non-code files that matter (config, operator instructions).
 4. For each existing document that records state or decisions (handover notes, changelog, decision lists), propose one decision (mode 3) on its role from now on: kept with a stated role that does not overlap the record (for example "CHANGELOG: what shipped in each version"), frozen as history, or reduced to a pointer to `documentation/`.
-5. Add one line to the project's agent instructions (`AGENTS.md`; create it if the project has none), where sessions read first: "Build record: `documentation/` (newest `state-report-*.md` first), kept with the noni-documentation-tracking skill; every session reads it first and records its work there; it takes priority over any other way of recording decisions."
+5. Add one line to the project's agent instructions (`AGENTS.md`; create it if the project has none), where sessions read first: "Build record: `documentation/` (newest `state-report-*.md` first), kept with the docdd skill; every session reads it first and records its work there; it takes priority over any other way of recording decisions."
 6. Run `T finish I001`, then `T check`.
 
 Done when `T check` passes, the agent instructions point to `documentation/`, the baseline names every existing source of decisions and specs, and each of those has a proposed or decided role.
