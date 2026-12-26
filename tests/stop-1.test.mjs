@@ -58,6 +58,7 @@ test('stop: tidying a worktree after recording is no work; recording behind an u
   const calls = [`git -C ${p.bots} worktree add -b fix ${wt}`, { file: `${wt}/bot.py` }, `cd ${p.shop} && ${STEP}`];
   assert.equal(answer(p, p.shop, ...calls, `rm -rf ${wt}`, `mkdir -p ${wt}/tmp`), '');
   assert.match(answer(p, p.shop, ...calls, `rm ${wt}/bot.py`), /shop-bots:bot\.py/);
+  fs.appendFileSync(path.join(p.shop, 'documentation', 'README.md'), '\n'); // what the step writes
   assert.equal(answer(p, p.shop, { file: `${p.bots}/bot.py` }, `cd "$(git rev-parse --show-toplevel)" && ${STEP}`), '');
 });
 
@@ -95,4 +96,12 @@ test('stop: tracked files count, whatever their name; local ones do not', () => 
   git(p.bots, 'add', '-f', '.'); git(p.bots, 'commit', '-q', '-m', 'start');
   for (const f of ['build/gen.py', '.env.example', 'src/target/a.py']) assert.ok(answer(p, p.shop, { file: path.join(p.bots, f) }).includes(`shop-bots:${f}`), f);
   for (const f of ['build/out.js', '.env', '.env.local', '.dev.vars', '.DS_Store']) assert.equal(answer(p, p.shop, { file: path.join(p.bots, f) }), '', f);
+});
+
+test("stop: after its worktree is gone, a session is not asked about others' uncommitted files", () => {
+  const p = setup();
+  const wt = path.join(p.top, '.worktrees', 'shop-fix');
+  later(path.join(p.shop, 'theirs.js'), 60);
+  assert.equal(answer(p, wt, { file: `${wt}/app.js` }, `cd ${wt} && ${STEP}`), '');
+  assert.match(answer(p, p.shop, 'ls'), /theirs\.js/);
 });

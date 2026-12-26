@@ -19,7 +19,8 @@ const clean = (name) => name.toLowerCase().replace(/[^\w.-]+/g, '-');
 export const projectName = (root) => clean(path.basename(root));
 
 // Git tells its own hooks which repository they run for; questions about other folders must not inherit that.
-export const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(?:DIR|WORK_TREE|IMPLICIT_WORK_TREE|INDEX_FILE|COMMON_DIR|PREFIX|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|GRAFT_FILE|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT)$/.test(k)));
+// Settings passed the same way (GIT_CONFIG_*) stay.
+export const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(?:DIR|WORK_TREE|IMPLICIT_WORK_TREE|INDEX_FILE|COMMON_DIR|PREFIX|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|GRAFT_FILE|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$/.test(k)));
 export const git = (cwd, ...args) => gitWith('', cwd, ...args);
 // The same with text on standard input. null when git fails or finds nothing.
 export function gitWith(input, cwd, ...args) {
@@ -46,8 +47,8 @@ export function onBranch(project, file) {
   const is = (ref) => !!ref && git(project, 'rev-parse', '--verify', '--quiet', ref) !== null;
   const remote = git(project, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')?.trim();
   const main = [remote?.replace('refs/remotes/origin/', 'refs/heads/'), remote, 'refs/heads/main', 'refs/heads/master', 'HEAD'].find(is);
-  if (!main) return false; // no commit yet
-  const refs = [main, ...(git(project, 'for-each-ref', '--format=%(refname)', `--no-merged=${main}`, 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean)];
+  // No main branch to be found: ask every branch.
+  const refs = [...(main ? [main] : []), ...(git(project, 'for-each-ref', '--format=%(refname)', ...(main ? [`--no-merged=${main}`] : []), 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean)];
   const out = refs.length ? gitWith(refs.map((r) => `${r}:./${file.replace(/\/$/, '')}\n`).join(''), project, 'cat-file', '--batch-check') : '';
   return / (?:blob|tree) /.test(out || '');
 }

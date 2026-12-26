@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as T from '../scripts/tracking.mjs';
-import { groupOf, projectName } from '../scripts/links.mjs';
+import { groupOf, projectName, git as gitOf } from '../scripts/links.mjs';
 import { shellWrites } from '../adapters/claude-code/session.mjs';
 import { git, setup, transcript, hook, asks } from './helpers.mjs';
 
@@ -143,4 +143,19 @@ test('Affects: a deleted file is not excused by a merged branch; a git hook asks
   try { assert.deepEqual(T.check(dir).problems, []); } finally { delete process.env.GIT_DIR; delete process.env.GIT_INDEX_FILE; }
   git(p.bots, 'merge', '-q', '--no-ff', '-m', 'merge', 'side'); git(p.bots, 'rm', '-q', 'new.py'); git(p.bots, 'commit', '-q', '-m', 'gone');
   assert.match(T.check(dir).problems.join(), /new\.py, which does not exist/);
+});
+
+test('Affects: every branch is asked when there is no main one; git settings from the environment stay', () => {
+  const p = setup();
+  git(p.bots, 'checkout', '-q', '-b', 'develop');
+  fs.writeFileSync(path.join(p.bots, 'bot.py'), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'start');
+  git(p.bots, 'checkout', '-q', '--orphan', 'pages'); git(p.bots, 'rm', '-q', '-r', '-f', '.');
+  const dir = path.join(p.shop, 'documentation');
+  const f = T.create(dir, 'decision', 'X');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- shop-bots:bot.py\n'));
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
+  assert.deepEqual(T.check(dir).problems, []);
+
+  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'docdd.test', GIT_CONFIG_VALUE_0: 'kept' });
+  try { assert.equal(gitOf(p.shop, 'config', 'docdd.test')?.trim(), 'kept'); } finally { for (const k of ['COUNT', 'KEY_0', 'VALUE_0']) delete process.env[`GIT_CONFIG_${k}`]; }
 });

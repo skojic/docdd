@@ -135,7 +135,8 @@ for (const [project, files] of pending) {
 
 // ---------- (b) uncommitted files newer than the record ----------
 function newerThanRecord() {
-  if (!hasRecord(place)) return { files: [], how: '' };
+  // The session's own folder is gone: what lies uncommitted in the main one is not known to be its work.
+  if (!hasRecord(place) || cwd !== real(input.cwd || process.cwd())) return { files: [], how: '' };
   let since = recorded.get(own)?.at || 0;
   const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.md')) since = Math.max(since, fs.statSync(p).mtimeMs); } };
   walk(docs(place));
