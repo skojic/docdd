@@ -201,3 +201,17 @@ test('renumber lists headings that cite the old id, but not the headings of the 
   assert.ok(r.mentions.some((m) => m.endsWith(`${path.basename(f)}:${heading}`)), r.mentions.join());
   assert.ok(!r.mentions.some((m) => m.startsWith('challenges')), r.mentions.join());
 });
+
+test('another table below the risks stays as it is; a second copy of the risk header goes', () => {
+  const { dir } = fresh();
+  const f = path.join(dir, 'risks.md');
+  T.riskAdd(dir, 'mine', { owner: 'o' }); T.riskAdd(dir, 'theirs', { owner: 'o' });
+  const legend = '| ID | Meaning |\n|---|---|\n| low | rarely |\n';
+  const [header, line] = read(f).split('\n').filter((l) => l.startsWith('|'));
+  fs.writeFileSync(f, read(f).replace('| R002', `\n${header}\n${line}\n| R002`) + `\n${legend}`);
+  T.riskSet(dir, 'R002', 'closed');
+  assert.ok(read(f).includes(`\n\n${legend}`));
+  assert.equal(read(f).split(header).length, 2);
+  assert.equal(read(f).split('\n').filter((l) => l === line).length, 1);
+  assert.deepEqual(T.parseRisks(read(f)).map((r) => r.ID), ['R001', 'R002']);
+});

@@ -144,7 +144,9 @@ function writeTable(file, columns, rows) {
   let i = 0;
   while (i < afterLines.length && afterLines[i].startsWith('|')) i++;
   // Rows below a blank line, as a merge by hand may leave them, were read too and are now in the table above.
-  const rest = afterLines.slice(i).filter((l) => !/^\|\s*(?:[RP]\d{3,}|ID)\s*\|/.test(l) && !/^\|[\s|:-]+\|$/.test(l));
+  // Of other tables below, nothing is touched: a header goes only when it is this table's, with the line under it.
+  const isHeader = (l) => /^\|/.test(l || '') && splitRow(l).join('|') === columns.join('|');
+  const rest = afterLines.slice(i).filter((l, n, all) => !/^\|\s*[RP]\d{3,}\s*\|/.test(l) && !isHeader(l) && !(isHeader(all[n - 1]) && /^\|[\s|:-]+\|$/.test(l)));
   fs.writeFileSync(file, before + table + '\n' + rest.join('\n'));
 }
 const readIf = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
