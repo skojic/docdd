@@ -176,3 +176,28 @@ test('renumber moves the lower of two rows, and waits for merge marks to go', ()
   assert.deepEqual(T.parseRisks(read(f)).map((r) => `${r.ID} ${r.Risk}`), ['R001 mine', 'R002 theirs']);
   assert.deepEqual(T.check(dir).problems, []);
 });
+
+test('rows below a blank line are taken into the table, never doubled', () => {
+  const { dir } = fresh();
+  const f = path.join(dir, 'risks.md');
+  T.riskAdd(dir, 'mine', { owner: 'o' }); T.riskAdd(dir, 'theirs', { owner: 'o' });
+  fs.writeFileSync(f, read(f).replace('| R002', '\n| R001') + '\nA note.\n');
+  T.renumber(dir, 'R001');
+  T.riskSet(dir, 'R002', 'closed');
+  assert.deepEqual(T.parseRisks(read(f)).map((r) => `${r.ID} ${r.Risk} ${r.Status}`), ['R001 mine open', 'R002 theirs closed']);
+  assert.match(read(f), /\nA note\.\n/);
+  assert.deepEqual(T.check(dir).problems, []);
+});
+
+test('renumber lists headings that cite the old id, but not the headings of the item itself', () => {
+  const { dir } = fresh();
+  T.create(dir, 'challenge', 'Mine');
+  const mine = path.join(dir, 'challenges', names(dir, 'challenges')[0]);
+  fs.appendFileSync(mine, '\n### C001-1 · a claim\n');
+  fs.writeFileSync(mine.replace('mine', 'theirs'), read(mine));
+  const f = T.create(dir, 'iteration', 'Answer C001');
+  const heading = read(f).split('\n').findIndex((l) => l.startsWith('# ')) + 1;
+  const r = T.renumber(dir, path.basename(mine).replace('mine', 'theirs'));
+  assert.ok(r.mentions.some((m) => m.endsWith(`${path.basename(f)}:${heading}`)), r.mentions.join());
+  assert.ok(!r.mentions.some((m) => m.startsWith('challenges')), r.mentions.join());
+});

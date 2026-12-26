@@ -143,7 +143,9 @@ function writeTable(file, columns, rows) {
   const afterLines = start >= 0 ? text.slice(start).split('\n') : [];
   let i = 0;
   while (i < afterLines.length && afterLines[i].startsWith('|')) i++;
-  fs.writeFileSync(file, before + table + '\n' + afterLines.slice(i).join('\n'));
+  // Rows below a blank line, as a merge by hand may leave them, were read too and are now in the table above.
+  const rest = afterLines.slice(i).filter((l) => !/^\|\s*(?:[RP]\d{3,}|ID)\s*\|/.test(l) && !/^\|[\s|:-]+\|$/.test(l));
+  fs.writeFileSync(file, before + table + '\n' + rest.join('\n'));
 }
 const readIf = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
 
@@ -500,7 +502,8 @@ export function renumber(dir, what) {
     id = nextId(dir, old[0]);
     const text = setFrontmatter(doc.text, { id })
       .replace(new RegExp(`^# ${old}(?!\\d)`, 'm'), `# ${id}`)
-      .replace(new RegExp(`^### ${old}-(?=\\d)`, 'gm'), `### ${id}-`);
+      .replace(new RegExp(`^### ${old}-(?=\\d)`, 'gm'), `### ${id}-`)
+      .replace(/<!--[\s\S]*?-->/g, (c) => c.replace(new RegExp(`(?<![\\w:])${old}(?!\\d)`, 'g'), id)); // the template's hints name the item
     const file = path.join(path.dirname(doc.file), id + name.slice(old.length));
     fs.writeFileSync(file, text);
     fs.unlinkSync(doc.file);
@@ -519,8 +522,8 @@ export function renumber(dir, what) {
   const mentions = [];
   const mention = new RegExp(`(?<![\\w:])${old}(?!\\d)`);
   const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md'].map((f) => path.join(dir, f))];
-  for (const f of files) readIf(f).split('\n').forEach((l, i) => {
-    if (mention.test(l) && !/^(?:id:|#|\s*tracking\.mjs|<!--)/.test(l) && !new RegExp(`^\\| *${old} *\\|`).test(l)) mentions.push(`${path.relative(dir, f)}:${i + 1}`);
+  for (const f of files) readIf(f).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, '')).split('\n').forEach((l, i) => {
+    if (mention.test(l) && !/^id:/.test(l) && !new RegExp(`^(?:# ${old}(?!\\d)|### ${old}-\\d)`).test(l) && !new RegExp(`^\\| *${old} *\\|`).test(l)) mentions.push(`${path.relative(dir, f)}:${i + 1}`);
   });
   if (kind === 'decision') for (const m of findMarkers(path.dirname(path.resolve(dir)), dir)) if (m.id === old) mentions.push(`${m.file}:${m.line} (code marker)`);
   return { id, old, mentions };

@@ -14,6 +14,7 @@ finished:
 - 2026-12-26T19:33:47+01:00 · Quotes, steps and titles are inserted literally; decide, supersede and finish refuse to overwrite; an unfinished iteration cannot be finished · new tests/safety.test.mjs
 - 2026-12-26T19:33:47+01:00 · One writer at a time per repository, ids looked up in every worktree and unmerged branch, ids past 999, renumber · 9 of the 11 new tests fail on the old script, all 124 tests pass on the new one
 - 2026-12-26T19:33:47+01:00 · Tests on GitHub for every pull request (Linux with Node 18 and 24, macOS) · not run before the pull request exists
+- 2026-12-26T19:37:02+01:00 · Review round 1: two bugs in renumber fixed (headings that cite the old id are listed; rows below a blank line are not doubled) · a test for each, all tests pass
 
 ## Current state
 <!-- fill: what works now, what does not, what is half-done. Facts a new session can act on. -->
