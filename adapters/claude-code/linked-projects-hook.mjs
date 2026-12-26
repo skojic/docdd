@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { groupOf, git, projectName } from '../../scripts/links.mjs';
 import { recordInfo, openIterations } from '../../scripts/tracking.mjs';
+import { sessionCalls } from './session.mjs';
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
@@ -24,12 +25,13 @@ let seen = null;
 try { seen = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first look */ }
 
 const others = group.projects.filter((p) => p !== group.here);
-const commits = (project, n) => (git(project, 'log', '--branches', '--no-merges', `-${n}`, '--since=14.days', '--date=format:%Y-%m-%d %H:%M', '--format=%H%x09%ad%x09%s') || '')
-  .split('\n').filter(Boolean).map((l) => { const [sha, date, subject] = l.split('\t'); return { sha, date, subject }; });
-
-const found = Object.fromEntries(others.map((p) => [p, commits(p, 20)]));
-const heads = Object.fromEntries(others.map((p) => [p, found[p].map((c) => c.sha)]));
-const show = (c) => `  - ${c.date} ${c.subject.slice(0, 120)}`;
+const lines = (out) => (out || '').split('\n').filter(Boolean);
+const commits = (project, ...range) => lines(git(project, 'log', '--branches', '--no-merges', '--format=%at%x09%s', ...range, '--', '.'))
+  .map((l) => { const [at, subject] = l.split('\t'); return { at: at * 1000, subject }; });
+// Where the branches are now. New commits are those no branch had at an earlier look, so deleting a branch is no news.
+const tips = Object.fromEntries(others.map((p) => [p, lines(git(p, 'for-each-ref', '--format=%(objectname)', 'refs/heads'))]));
+const stamp = (t) => new Date(t - new Date(t).getTimezoneOffset() * 60e3).toISOString().slice(0, 16).replace('T', ' ');
+const show = (c) => `  - ${stamp(c.at)} ${c.subject.slice(0, 120)}`;
 const out = [];
 
 if (start || !seen) {
@@ -39,25 +41,24 @@ if (start || !seen) {
     out.push(`Their shared build record: ${dir} (kept with the docdd skill; in progress: ${openIterations(dir).join(', ') || 'none'}). Work in any of these projects is recorded there, unless the project has its own record.`);
   }
   for (const p of others) {
-    const dirty = (git(p, 'status', '--porcelain') || '').split('\n').filter((l) => l && !l.endsWith('.DS_Store')).length;
+    const dirty = (git(p, 'status', '--porcelain', '--', '.') || '').split('\n').filter((l) => l && !l.endsWith('.DS_Store')).length;
     out.push(`- ${projectName(p)} (${p})${dirty ? `: ${dirty} uncommitted file(s)` : ''}`);
-    out.push(...found[p].slice(0, 3).map(show));
+    out.push(...commits(p, '-3', '--since=14.days').map(show));
   }
 } else {
-  let transcript = null;
-  const mine = (sha) => { // this session's own commit: git printed its short id into the transcript
-    if (transcript === null) try { transcript = fs.readFileSync(input.transcript_path, 'utf8'); } catch { transcript = ''; }
-    return transcript.includes(sha.slice(0, 7));
-  };
+  let session = null;
   for (const p of others) {
-    if (!seen[p]) continue;
-    const fresh = found[p].filter((c) => !seen[p].includes(c.sha) && !mine(c.sha));
+    if (!seen[p]) { seen[p] = []; continue; } // joined the group after the first look
+    const known = seen[p].filter((sha) => git(p, 'cat-file', '-e', `${sha}^{commit}`) !== null);
+    if (tips[p].every((sha) => known.includes(sha))) continue;
+    session ||= sessionCalls(input.transcript_path, input.cwd || process.cwd());
+    const fresh = commits(p, '-50', '--not', ...known).filter((c) => !session.committedAt(p, c.at));
     if (fresh.length) out.push(`- ${projectName(p)} (${p}):`, ...fresh.slice(0, 5).map(show));
   }
   if (out.length) out.unshift('New commits in linked projects since your last message, not made by this session. Check whether they affect the current work:');
 }
 
-fs.writeFileSync(stateFile, JSON.stringify(heads));
+fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(others.map((p) => [p, [...new Set([...tips[p], ...(seen?.[p] || [])])].slice(0, 500)]))));
 if (start) for (const f of fs.readdirSync(stateDir)) { // sessions long gone
   const p = path.join(stateDir, f);
   try { if (Date.now() - fs.statSync(p).mtimeMs > 14 * 864e5) fs.unlinkSync(p); } catch { /* another session removed it */ }

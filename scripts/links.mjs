@@ -20,16 +20,28 @@ export function git(cwd, ...args) {
   try { return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024 }); } catch { return null; }
 }
 
-// Every working folder of a project: its main one first, then its git worktrees.
-// A folder inside a repository, a submodule, or a folder without git stands for itself.
+// Every working folder of a project: the one in the main checkout first, then those in git worktrees.
+// A submodule or a folder without git stands for itself.
 export function checkouts(project) {
   const self = real(project);
-  const top = git(self, 'rev-parse', '--show-toplevel')?.trim();
-  if (!top || real(top) !== self) return [self];
+  const found = git(self, 'rev-parse', '--show-toplevel')?.trim();
+  if (!found) return [self];
+  const top = real(found);
   const list = (git(self, 'worktree', 'list', '--porcelain') || '').split('\n').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9))
     // A bare clone and a submodule list their git folder first; that is not a place where work happens.
     .filter((d) => isDir(d) && git(d, 'rev-parse', '--is-inside-work-tree')?.trim() === 'true').map(real);
-  return list.includes(self) ? list : [self];
+  if (!list.includes(top)) return [self];
+  return list.map((c) => path.join(c, path.relative(top, self))).filter((d) => d === self || isDir(d));
+}
+
+// True when a file of the project is on one of its branches, checked out or not.
+export function onBranch(project, file) {
+  const refs = (git(project, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean);
+  if (!refs.length) return false;
+  try {
+    const out = execFileSync('git', ['cat-file', '--batch-check'], { cwd: project, encoding: 'utf8', input: refs.map((r) => `${r}:./${file.replace(/\/$/, '')}\n`).join(''), stdio: ['pipe', 'pipe', 'ignore'] });
+    return / (?:blob|tree) /.test(out);
+  } catch { return false; }
 }
 
 function members(pattern) {
@@ -53,8 +65,8 @@ export function groupOf(cwd) {
   const at = real(cwd);
   const top = git(at, 'rev-parse', '--show-toplevel')?.trim();
   const rel = top ? path.relative(real(top), at) : '';
-  // cwd as it is, then the same folder in the project's other checkouts: a worktree belongs to its project.
-  const spots = [at, ...(top ? checkouts(top).map((c) => path.join(c, rel)) : [])];
+  // The same folder in the main checkout first: a worktree belongs to its project, also when it lies inside another folder of it.
+  const spots = [...(top ? checkouts(top).map((c) => path.join(c, rel)) : []), at];
   for (const g of config.groups || []) {
     const patterns = g.projects || [];
     const projects = [...new Set(patterns.flatMap(members))].sort();

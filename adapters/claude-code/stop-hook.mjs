@@ -4,6 +4,7 @@
 // record that owns them was last updated. Which files:
 //  - in the project the session runs in: every uncommitted file, and what this session committed;
 //  - in linked projects (scripts/links.mjs) and other git worktrees: only what this session changed.
+// What this session changed must be recorded by this session: another one writing in a shared record does not cover it.
 // A project's owner is its own documentation/ record, else the record of its group. A project with
 // neither is left alone, and so is any documentation/ folder without the marker.
 // Without git, file times are compared (code-map.md paths if present, else the project minus hidden,
@@ -45,7 +46,7 @@ function uncommitted(folder) {
   const entries = out.split('\0');
   for (let i = 0; i < entries.length; i++) {
     if (!entries[i]) continue;
-    files.push(entries[i].slice(3).slice(prefix.length));
+    if (!entries[i].endsWith('/')) files.push(entries[i].slice(3).slice(prefix.length)); // a folder here is another repository
     if (/^[RC]/.test(entries[i])) i++; // the old name follows
   }
   return files;
@@ -62,7 +63,7 @@ function committed(folder) {
 // committed counts no later than the last commit of the record.
 function recordTime(folder) {
   const open = uncommitted(folder);
-  const last = open && Number(git(folder, 'log', '-1', '--format=%at', '--', 'documentation')?.trim() || 0) * 1000;
+  const last = open && Number(git(folder, 'log', '-1', '--format=%ct', '--', 'documentation')?.trim() || 0) * 1000;
   let t = 0;
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -74,10 +75,16 @@ function recordTime(folder) {
   walk(docs(folder));
   return t;
 }
-function changedIn(folder, since, everything) {
+// since: when the record was last written by anyone; mine: when this session last wrote it.
+// committedSince: the same for commits. In the record's own project a session may commit work that
+// another one did and recorded, so there any update of the record counts.
+function changedIn(folder, since, mine, committedSince, everything) {
   const own = hasRecord(folder);
-  const keep = (f) => path.basename(f) !== '.DS_Store' && !(own && f.startsWith('documentation/'))
-    && mtime(path.join(folder, f)) > since && (everything || session.changed(path.join(folder, f), folder));
+  const counts = (f) => path.basename(f) !== '.DS_Store' && !(own && f.startsWith('documentation/'));
+  const keep = (f) => {
+    const t = mtime(path.join(folder, f));
+    return counts(f) && ((t > mine && session.changed(folder, t)) || (everything && t > since));
+  };
   const open = uncommitted(folder);
   if (open === null) {
     const files = [];
@@ -86,8 +93,7 @@ function changedIn(folder, since, everything) {
     walkProject(folder, own ? docs(folder) : path.join(folder, '.none'), (file) => files.push(path.relative(folder, file)), mapped.length ? mapped : ['.']);
     return { how: ' (no git: compared file times)', files: files.filter(keep) };
   }
-  const late = committed(folder).filter((c) => c.at > since + COMMIT_GRACE_MS && mtime(path.join(folder, c.name)) > since)
-    .map((c) => c.name).filter((f) => path.basename(f) !== '.DS_Store' && !(own && f.startsWith('documentation/')));
+  const late = committed(folder).filter((c) => counts(c.name) && c.at > committedSince + COMMIT_GRACE_MS && mtime(path.join(folder, c.name)) > committedSince).map((c) => c.name);
   return { how: '', files: [...new Set([...open.filter(keep), ...late])] };
 }
 
@@ -95,6 +101,7 @@ function changedIn(folder, since, everything) {
 const here = { name: projectName(group?.here || checkouts(place)[0]), folders: [place, ...checkouts(place).filter((c) => c !== place)] };
 const siblings = (group?.projects || []).filter((p) => p !== group.here && !here.folders.includes(p)).map((p) => ({ name: projectName(p), folders: checkouts(p) }));
 const all = [here, ...siblings];
+session.tellApart(all.flatMap((p) => p.folders));
 const owners = new Map(); // project that holds the record → projects recorded there
 for (const project of all) {
   const owner = project.folders.some(hasRecord) ? project : all.find((p) => p.folders.includes(group?.record) && p.folders.some(hasRecord));
@@ -108,13 +115,13 @@ for (const [owner, projects] of owners) {
   const copies = owner.folders.filter(hasRecord).filter((f, i) => i === 0 || session.workedIn(f)).map((f) => ({ f, t: recordTime(f) })).sort((a, b) => b.t - a.t);
   const { f: root, t: since } = copies[0];
   const dir = docs(root);
+  const mine = session.known ? session.recordedAt(owner.folders) : since;
   const changed = [];
   let how = '';
   for (const project of projects) {
     for (const folder of project.folders) {
       const everything = folder === place;
-      if (!everything && !session.workedIn(folder)) continue;
-      const c = changedIn(folder, since, everything);
+      const c = changedIn(folder, since, mine, project === owner ? Math.max(since, mine) : mine, everything);
       if (c.files.length) how ||= c.how;
       changed.push(...c.files.map((f) => (project === owner ? f : `${project.name}:${f}`)));
     }

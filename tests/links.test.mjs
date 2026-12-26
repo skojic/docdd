@@ -112,20 +112,28 @@ test('Affects: project:path is checked in the linked project', () => {
   git(p.bots, 'worktree', 'add', '-q', '-b', 'w', wt);
   fs.writeFileSync(path.join(wt, 'new.py'), 'x');
   write('- shop-bots:new.py'); assert.deepEqual(T.check(dir).problems, [], 'still on a branch in a worktree');
+  git(wt, 'add', '.'); git(wt, 'commit', '-q', '-m', 'new'); git(p.bots, 'worktree', 'remove', wt);
+  assert.deepEqual(T.check(dir).problems, [], 'on a branch that is not checked out');
+  git(p.bots, 'branch', '-q', '-D', 'w'); assert.match(T.check(dir).problems[0], /does not exist/);
 });
 
 test('news: overview at the start, later only commits by others', () => {
   const p = setup();
   const news = (event, more = {}) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 's1', cwd: p.shop, ...more });
-  const commit = (m) => { git(p.bots, 'commit', '-q', '--allow-empty', '-m', m); return git(p.bots, 'rev-parse', '--short=7', 'HEAD').trim(); };
+  const commit = (m) => { fs.writeFileSync(path.join(p.bots, m), m); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', m); };
   commit('first');
   assert.match(news('SessionStart'), /shop-bots[\s\S]*first/);
   assert.equal(news('UserPromptSubmit'), '');
   commit('from another session');
   assert.match(news('UserPromptSubmit'), /from another session/);
   assert.equal(news('UserPromptSubmit'), '', 'told once');
-  const own = commit('mine');
-  assert.equal(news('UserPromptSubmit', { transcript_path: transcript(p, `[main ${own}] mine`) }), '');
+  commit('mine');
+  assert.equal(news('UserPromptSubmit', { transcript_path: transcript(p, { command: `git -C ${p.bots} commit -q -m mine`, from: -3, to: 3 }) }), '', 'also when git printed nothing');
+  for (let i = 0; i < 22; i++) commit(`old${i}`);
+  git(p.bots, 'switch', '-q', '-c', 'side'); commit('side 1'); git(p.bots, 'switch', '-q', 'main');
+  news('UserPromptSubmit');
+  git(p.bots, 'branch', '-q', '-D', 'side');
+  assert.equal(news('UserPromptSubmit'), '', 'deleting a branch is no news');
   assert.equal(hook('linked-projects-hook.mjs', { hook_event_name: 'SessionStart', cwd: p.other }), '');
 });
 
@@ -155,7 +163,7 @@ test('stop: worktrees count for the project they were made from', () => {
   const rec = path.join(p.top, 'work', 'shop-record');
   git(p.shop, 'worktree', 'add', '-q', '-b', 'record', rec);
   later(path.join(rec, 'documentation', 'note.md'), 60);
-  assert.equal(stop({ cwd: p.shop, transcript_path: transcript(p, `edit ${wt}/bot.py`, `edit ${rec}/documentation/note.md`) }), '');
+  assert.equal(stop({ cwd: p.shop, transcript_path: transcript(p, { command: `edit ${wt}/bot.py`, from: 4, to: 6 }, { command: `edit ${rec}/documentation/note.md`, from: 58, to: 61 }) }), '');
 });
 
 test('stop: reading next door is not working there, nor is work done there at another time', () => {
@@ -166,6 +174,9 @@ test('stop: reading next door is not working there, nor is work done there at an
   assert.equal(from({ command: 'curl https://shop.com/shop/x > page.html' }), '');
   assert.equal(from({ command: `touch ${p.shop}/other.js`, from: 10, to: 20 }), '', 'written by someone else, later');
   assert.match(from({ command: `touch ${p.shop}/app.js`, from: 95, to: 105 }), /app\.js/);
+  assert.match(from({ command: 'cd .. && sed -i s/a/b/ shop/app.js', from: 95, to: 105 }), /app\.js/, 'through the parent folder');
+  assert.match(from({ command: 'for d in ../sho*; do touch $d/app.js; done', from: 95, to: 105 }), /app\.js/, 'through a glob');
+  assert.equal(from({ command: 'cd .. && make', from: 10, to: 20 }), '');
 });
 
 test('stop: each project is checked against the record that owns it', () => {
@@ -177,7 +188,9 @@ test('stop: each project is checked against the record that owns it', () => {
   const { reason } = JSON.parse(stop({ cwd: api, transcript_path: t }));
   assert.ok(reason.includes(path.join(p.shop, 'documentation')) && !reason.includes(path.join(api, 'documentation')), reason);
   later(path.join(p.shop, 'documentation', 'note.md'), 60);
-  assert.equal(stop({ cwd: api, transcript_path: t }), '', 'recorded in the shared record');
+  assert.match(stop({ cwd: api, transcript_path: t }), /bot\.py/, "another session's note does not cover this work");
+  const noted = transcript(p, { command: `touch ${p.bots}/bot.py`, cwd: api, from: 4, to: 6 }, { command: 'node tracking.mjs step I001 "bot"', cwd: p.shop, from: 50, to: 61 });
+  assert.equal(stop({ cwd: api, transcript_path: noted }), '', 'recorded in the shared record');
 });
 
 test('stop: a broken shared record is not the concern of a session that did nothing', () => {
@@ -226,4 +239,78 @@ test('bare clones, submodules and folders inside one repository', () => {
   assert.equal(groupOf(path.join(mono, 'pk2', 'src')).here, path.join(mono, 'pk2'));
   later(path.join(mono, 'pk2', 'src', 'b.js'));
   assert.match(stop({ cwd: path.join(mono, 'pk2') }), /pk2:src\/b\.js/);
+});
+
+test("stop: subagents' work is the session's work", () => {
+  const p = setup();
+  later(path.join(p.bots, 'bot.py'));
+  const main = transcript(p, 'ls');
+  assert.equal(stop({ cwd: p.shop, transcript_path: main }), '');
+  fs.mkdirSync(path.join(p.top, 't', 'subagents'), { recursive: true });
+  fs.renameSync(main, path.join(p.top, 'keep'));
+  fs.renameSync(transcript(p, `touch ${p.bots}/bot.py`), path.join(p.top, 't', 'subagents', 'agent-1.jsonl'));
+  fs.renameSync(path.join(p.top, 'keep'), main);
+  assert.match(stop({ cwd: p.shop, transcript_path: main }), /bot\.py/);
+});
+
+test('stop: amending the commit that holds the record does not make it stale', () => {
+  const p = setup();
+  git(p.shop, 'add', '.');
+  env = { GIT_AUTHOR_DATE: at(-3600), GIT_COMMITTER_DATE: at(-3600) };
+  git(p.shop, 'commit', '-q', '-m', 'record');
+  env = {};
+  later(path.join(p.shop, 'app.js'), -600);
+  later(path.join(p.shop, 'documentation', 'note.md'), -60);
+  git(p.shop, 'add', 'documentation'); git(p.shop, 'commit', '-q', '--amend', '--no-edit');
+  assert.equal(stop({ cwd: p.shop, transcript_path: transcript(p, 'ls') }), '');
+});
+
+test('stop: work merged from a worktree that is gone still needs its step', () => {
+  const p = setup();
+  git(p.bots, 'commit', '-q', '--allow-empty', '-m', 'start');
+  const wt = path.join(p.top, 'work', 'fix');
+  git(p.bots, 'worktree', 'add', '-q', '-b', 'fix', wt);
+  fs.writeFileSync(path.join(wt, 'bot.py'), 'x');
+  git(wt, 'add', '.');
+  env = { GIT_AUTHOR_DATE: at(-600) };
+  git(wt, 'commit', '-q', '-m', 'fix');
+  env = {};
+  git(p.bots, 'merge', '-q', 'fix'); git(p.bots, 'worktree', 'remove', wt);
+  assert.match(stop({ cwd: p.shop, transcript_path: transcript(p, { command: `cd ${wt} && git commit -q -m fix`, from: -605, to: -595 }) }), /shop-bots:bot\.py/);
+});
+
+test('a worktree inside the project folder is its own place', () => {
+  const p = setup();
+  git(p.bots, 'commit', '-q', '--allow-empty', '-m', 'start');
+  const wt = path.join(p.bots, '.claude', 'worktrees', 'x');
+  git(p.bots, 'worktree', 'add', '-q', '-b', 'x', wt);
+  later(path.join(p.bots, 'theirs.py'));
+  assert.equal(groupOf(wt).place, wt);
+  assert.equal(stop({ cwd: wt, transcript_path: transcript(p, { command: 'npm test', cwd: wt }) }), '');
+  later(path.join(wt, 'mine.py'));
+  assert.match(stop({ cwd: wt, transcript_path: transcript(p, { command: 'npm test', cwd: wt }) }), /1 file\(s\).*shop-bots:mine\.py/);
+});
+
+test('folders of one repository: worktrees map to each other, and news stays in its folder', () => {
+  const p = setup();
+  const mono = path.join(p.top, 'mono');
+  for (const d of ['pk1', 'pk2']) { fs.mkdirSync(path.join(mono, d), { recursive: true }); fs.writeFileSync(path.join(mono, d, 'f'), 'x'); }
+  git(mono, 'init', '-q', '-b', 'main'); T.init(path.join(mono, 'pk1', 'documentation'));
+  git(mono, 'add', '.'); git(mono, 'commit', '-q', '-m', 'start');
+  fs.writeFileSync(process.env.DOCDD_LINKS, JSON.stringify({ groups: [{ name: 'mono', record: `${mono}/pk1`, projects: [`${mono}/pk*`] }] }));
+  const wt = path.join(p.top, 'wt');
+  git(mono, 'worktree', 'add', '-q', '-b', 'w', wt);
+  later(path.join(wt, 'pk2', 'a.js'));
+  const edit = { command: 'touch a.js', cwd: path.join(wt, 'pk2'), from: 4, to: 6 };
+  assert.match(stop({ cwd: path.join(wt, 'pk2'), transcript_path: transcript(p, edit) }), /pk2:a\.js/);
+  later(path.join(wt, 'pk1', 'documentation', 'note.md'), 60);
+  const note = { command: 'echo x >> ../pk1/documentation/note.md', cwd: path.join(wt, 'pk2'), from: 58, to: 61 };
+  assert.equal(stop({ cwd: path.join(wt, 'pk2'), transcript_path: transcript(p, edit, note) }), '');
+
+  const news = (event) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 'm', cwd: path.join(mono, 'pk1') });
+  news('SessionStart');
+  fs.writeFileSync(path.join(mono, 'pk1', 'g'), 'x'); git(mono, 'add', '.'); git(mono, 'commit', '-q', '-m', 'only pk1');
+  assert.equal(news('UserPromptSubmit'), '');
+  fs.writeFileSync(path.join(mono, 'pk2', 'g'), 'x'); git(mono, 'add', '.'); git(mono, 'commit', '-q', '-m', 'in pk2');
+  assert.match(news('UserPromptSubmit'), /pk2[\s\S]*in pk2/);
 });
