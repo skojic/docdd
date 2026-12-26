@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as T from '../scripts/tracking.mjs';
-import { git, setup, asks, STEP, later } from './helpers.mjs';
+import { git, setup, later, stop, asks, STEP } from './helpers.mjs';
 
 test('stop: work in a project without a record is asked for in the shared record, until recorded there', () => {
   const p = setup();

@@ -76,12 +76,15 @@ test('records made under the old name stay records; new ones carry the new name'
 
 test('Affects without a group: a colon does not excuse a missing path', () => {
   const p = setup();
-  fs.writeFileSync(process.env.DOCDD_LINKS, '{}');
   const dir = path.join(p.shop, 'documentation');
   const f = T.create(dir, 'decision', 'X');
-  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n'));
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n- shop-bots:bot.py\n'));
   T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
-  assert.match(T.check(dir).problems.join(), /app\.js:handler, which does not exist/);
+  fs.writeFileSync(path.join(p.bots, 'bot.py'), 'x');
+  fs.writeFileSync(process.env.DOCDD_LINKS, '{}');
+  const problems = T.check(dir).problems.join();
+  assert.match(problems, /app\.js:handler, which does not exist/);
+  assert.doesNotMatch(problems, /shop-bots/, 'a linked project cannot be checked without the group list');
 });
 
 test('groups: the record belongs to its group, a project may be in two, names may repeat, a pattern may be a whole folder', () => {

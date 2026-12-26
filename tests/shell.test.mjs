@@ -28,14 +28,29 @@ const CASES = [
   ['chmod +x a.sh; chmod 644 b.txt', ['/w/shop/a.sh', '/w/shop/b.txt']],
   ["cat > n.md <<'A'\nsee 'x/y.md'\nA\npython3 - <<'B'\np='c.md'; d=join(h, 'no.md'); g=glob('../b*')\nopen(p,'w').write('')\nB", ['/w/shop/n.md', '/w/shop/c.md']],
   ['npm ci; npm install; npm run build', []],
-  ['npm install --save-exact x', ['/w/shop']],
+  ['npm install --save-exact x; npm install -g y', ['/w/shop/package.json']],
+  ['for f in a b; do out="$out $f"; done; echo "$out"; PATH=$PATH:/x; echo $PATH; touch z', ['/w/shop/z']],
+  ['cd "$(mktemp -d)" && touch x.js; cd /w/bots; touch y.js; cd $nope; rm z', ['/w/bots/y.js']],
+  ['(cd ../bots && npm test); touch y.js; $(cd /tmp); touch z', ['/w/shop/y.js', '/w/shop/z']],
+  ["perl -0pi -e 's/a/b/' a.py; sed --in-place s/a/b/ b.py; perl -MList::Util -e 1 c.py; patch -p1 < x.patch", ['/w/shop/a.py', '/w/shop/b.py', '/w/shop']],
+  ['rsync -a dist/ user@host:/var/www; cp a b:c', []],
+  ["python3 -c 'import json; print(len(json.load(open(\"src/a.json\"))) > 3)'", []],
+  ['cat > a.md <<"END-X"\nrm important.js\nEND-X\ntouch b; cat <<< "x"; cat <<E\nE\ntouch c', ['/w/shop/a.md', '/w/shop/b', '/w/shop/c']],
   ['git mv a b; git rm --cached c; git -C ../bots apply x.patch; git add d', ['/w/shop/a', '/w/shop/b', '/w/shop/c', '/w/bots']],
 ];
 for (const [command, expected] of CASES) {
   test(`writes of: ${command.split('\n')[0].slice(0, 70)}`, () => assert.deepEqual(run(command).writes.map((x) => x.path + (x.prefix ? '*' : '')), expected));
 }
 
+test('long loops stay cheap', () => {
+  const names = Array.from({ length: 60 }, (_, i) => `n${i}`).join(' ');
+  const start = Date.now();
+  run(`for f in ${names}; do for g in ${names}; do echo "$f $g $f $g $f $g"; done; done; ${'a="$a$a$a x"; '.repeat(60)}`);
+  assert.ok(Date.now() - start < 1000);
+});
+
 test('worktrees a command adds', () => {
+  assert.deepEqual(run('b=$(date +%s); git worktree add -b x ../work-$b').worktrees, []);
   assert.deepEqual(run('git -C ../bots worktree add -q -b fix ../wt/bots-fix origin/main').worktrees, [{ path: '/w/wt/bots-fix', from: '/w/bots' }]);
 });
 

@@ -460,7 +460,10 @@ export function check(dir, source = 'cli') {
   const group = groupOf(root);
   const affectsProblem = (p) => {
     const m = p.match(/^([\w.-]+):(.+)$/);
-    if (!m || !group || exists(p)) return exists(p) ? '' : 'does not exist (mark a deleted path "(removed)")';
+    if (exists(p)) return '';
+    // Without a group (CI, another machine) a project's name cannot be checked; a file's name before the colon is a mistake.
+    if (!m || (!group && (exists(m[1]) || /\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|md|json|html|css|sh|sql|toml|ya?ml)$/i.test(m[1])))) return 'does not exist (mark a deleted path "(removed)")';
+    if (!group) return '';
     const targets = group.projects.filter((x) => projectName(x) === m[1].toLowerCase()); // two may share a folder name
     // A member that is not on this machine cannot be checked; a name that fits no member is a mistake.
     if (!targets.length) return group.expects(m[1]) ? '' : `names a project that is not linked (linked: ${group.projects.map(projectName).join(', ')})`;

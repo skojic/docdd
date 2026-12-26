@@ -8,8 +8,8 @@ import { git, setup, later, hook, stop, asks, STEP } from './helpers.mjs';
 
 test('stop: only a real write to the record counts as recording', () => {
   const p = setup();
-  const edit = { file: `${p.bots}/bot.py` };
-  for (const c of [`cd ${p.shop} && node "/s/tracking.mjs" check`, `cat ${p.shop}/documentation/risks.md && npm test`, { command: `cd ${p.shop} && ${STEP}`, error: true }, `cd ${p.shop} && git add documentation && git commit -qm x`]) assert.match(asks(p, p.shop, edit, c), /bot\.py/, JSON.stringify(c));
+  const edit = { file: `${p.bots}/bot.py`, at: -90 };
+  for (const c of [`cd ${p.shop} && node "/s/tracking.mjs" check`, `cat ${p.shop}/documentation/risks.md && npm test`, { command: `cd ${p.shop} && ${STEP}`, error: true, at: -60 }, `cd ${p.shop} && git add documentation && git commit -qm x`]) assert.match(asks(p, p.shop, edit, c), /bot\.py/, JSON.stringify(c));
 });
 
 test('stop: each project is asked for in the record that owns it', () => {
@@ -54,5 +54,16 @@ test('bare clones, submodules, folders of one repository, unreadable folders', (
   const news = (event) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 'm', cwd: path.join(mono, 'pk1') });
   news('SessionStart');
   fs.writeFileSync(path.join(mono, 'pk1', 'g'), 'x'); git(mono, 'add', '.'); git(mono, 'commit', '-q', '-m', 'only pk1');
+  assert.equal(news('UserPromptSubmit'), '');
+});
+
+test('news: a cut list says so, and a session that starts again hears what it missed', () => {
+  const p = setup();
+  const news = (event) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 'c', cwd: p.shop });
+  const add = () => { for (let i = 0; i < 8; i++) git(p.bots, 'commit', '-q', '--allow-empty', '-m', `other${i}`); };
+  add(); news('SessionStart');
+  fs.writeFileSync(path.join(p.bots, 'a'), 'x'); git(p.bots, 'add', '.');
+  for (let i = 0; i < 8; i++) { fs.writeFileSync(path.join(p.bots, 'a'), `${i}`); git(p.bots, 'commit', '-q', '-a', '-m', `next${i}`); }
+  assert.match(news('SessionStart'), /New commits[\s\S]*next7[\s\S]*and 3 more/);
   assert.equal(news('UserPromptSubmit'), '');
 });

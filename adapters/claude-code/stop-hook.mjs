@@ -5,8 +5,8 @@
 //      code-map.md paths if present, else the project minus hidden, dependency and build folders); or
 //  (c) this session wrote files in a project, or in one linked to it (scripts/links.mjs), after it last
 //      wrote the record that owns that project: its own documentation/, else the one of its group.
-// (c) looks only at the session's own calls (session.mjs), so it holds after commits, merges and in
-// git worktrees. It may ask when there was nothing worth recording; the answer is then one step saying so.
+// (c) starts from the session's own calls (session.mjs), so it holds after commits, merges and in git
+// worktrees; a path from a shell command counts only when the file really changed since the command began. It may ask when there was nothing worth recording; the answer is then one step saying so.
 // Projects without a record of their own or of a group, and documentation/ folders without the marker, are
 // left alone. Returns early when stop_hook_active is set, so it never loops.
 import fs from 'node:fs';
@@ -23,7 +23,6 @@ try { input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catc
 if (input.stop_hook_active) process.exit(0);
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
-const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 const docs = (p) => path.join(p, 'documentation');
 const hasRecord = (p) => !!p && fs.existsSync(docs(p)) && !!recordInfo(docs(p));
 
@@ -33,9 +32,12 @@ const top = git(cwd, 'rev-parse', '--show-toplevel')?.trim();
 const place = [cwd, top && real(top)].find(hasRecord) || group?.place || (top ? real(top) : cwd);
 
 // ---------- the projects and the record that owns each ----------
-const own = { name: projectName(group?.here || checkouts(place)[0]), folders: [...new Set([place, ...checkouts(place)])] };
-const projects = [own, ...(group?.projects || []).filter((p) => p !== group.here && !own.folders.includes(p)).map((p) => ({ name: projectName(p), folders: checkouts(p) }))];
-for (const p of projects) p.record = p.folders.some(hasRecord) ? p : projects.find((o) => group && o.folders.includes(group.recordOf(p === own ? group.here : p.folders[0])) && o.folders.some(hasRecord));
+// A folder inside a member may have its own record; the member is then a project of its own.
+const ownFolders = [...new Set([place, ...checkouts(place)])];
+const stands = !!group && (place === group.place || ownFolders.includes(group.here));
+const own = { name: projectName(stands ? group.here : ownFolders.at(ownFolders.length > 1 ? 1 : 0)), member: stands ? group.here : place, folders: ownFolders };
+const projects = [own, ...(group?.projects || []).filter((p) => p !== own.member && !ownFolders.includes(p)).map((p) => ({ name: projectName(p), member: p, folders: checkouts(p) }))];
+for (const p of projects) p.record = p.folders.some(hasRecord) ? p : projects.find((o) => group && (o.member === group.recordOf(p.member) || o.folders.includes(group.recordOf(p.member))) && o.folders.some(hasRecord));
 if (!projects.some((p) => p.record)) process.exit(0);
 
 // ---------- (c) what this session wrote, and whether it recorded it afterwards ----------
@@ -61,22 +63,44 @@ function locate({ path: p, prefix }) {
   if (found) return [{ ...found, file: path.relative(found.folder, p) }];
   return prefix ? places.filter((x) => x.folder.startsWith(p)).map((x) => ({ ...x, file: '' })) : [];
 }
+// Whether what a command's text says it wrote is so. Files change their ctime when written, moved or given
+// other rights; a later change keeps it true. In a folder or behind a glob, only changes during the call count.
+const listed = new Map();
+const ctime = (p) => { try { return fs.lstatSync(p).ctimeMs; } catch { return 0; } };
+function changedBy(call, w, { folder, file }) {
+  if (call.file || !fs.existsSync(folder)) return true; // a file tool; or a worktree that is gone
+  const from = call.from - 1000;
+  const target = path.join(folder, file);
+  if (!w.prefix && fs.existsSync(target) && !fs.statSync(target).isDirectory()) return ctime(target) >= from;
+  if (w.guess || git(folder, 'rev-parse', '--git-dir') === null) return !w.guess;
+  if (!w.prefix && !fs.existsSync(target)) return !!git(folder, 'log', '--all', '-1', '--format=%h', '--', file); // deleted: work when git knew it
+  if (!listed.has(folder)) listed.set(folder, (git(folder, 'ls-files', '-z', '-co', '--exclude-standard') || '').split('\0').filter(Boolean).map((f) => [f, ctime(path.join(folder, f))]));
+  return listed.get(folder).some(([f, t]) => (w.prefix ? f.startsWith(file) : !file || inside(f, file)) && t >= from && t <= call.to + 2000);
+}
+// A failed command may have recorded before its later part failed: then the record changed meanwhile.
+function recordTouched(call, folder) {
+  let hit = false;
+  const walk = (d) => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.md')) { const t = ctime(p); hit ||= t >= call.from - 1000 && t <= call.to + 1000; } } } catch { /* gone */ } };
+  walk(docs(folder));
+  return hit;
+}
+
 const pending = new Map(projects.map((p) => [p, new Set()]));
 const recorded = new Map(); // project with a record → folder of the copy this session wrote last, and when
 for (const call of calls) {
-  const wrote = call.writes.flatMap((w) => locate(w).filter((x) => !w.guess || !fs.existsSync(x.folder) || isFile(w.path)));
+  const wrote = call.writes.flatMap((w) => locate(w).filter((x) => changedBy(call, w, x)));
   for (const { project, file } of wrote) {
     if (project.record === project && inside(file, 'documentation')) continue;
     if (isIgnoredPath(file) || /^\.(?:DS_Store|env(?:\..*)?|dev\.vars(?:\..*)?)$/.test(path.basename(file))) continue; // local files, never work
     pending.get(project).add(file || '.');
   }
-  if (call.failed) continue;
   const notes = [
     ...wrote.filter((w) => w.project.record === w.project && inside(w.file, 'documentation')),
     ...call.records.flatMap((folder) => locate({ path: folder })).filter((w) => w.project.record === w.project),
   ];
   // A command that changes files and records them in one go counts as recorded.
   for (const { project, folder } of notes) {
+    if (call.failed && !recordTouched(call, folder)) continue;
     recorded.set(project, { folder, at: call.to });
     for (const p of projects) if (p.record === project) pending.get(p).clear();
   }

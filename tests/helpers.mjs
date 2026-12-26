@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as T from '../scripts/tracking.mjs';
+import { shellWrites } from '../adapters/claude-code/session.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'core.hooksPath=/dev/null', ...a], { cwd, encoding: 'utf8' });
@@ -43,4 +44,15 @@ export const hook = (name, input) => {
 export const stop = (input) => hook('stop-hook.mjs', input);
 
 export const STEP = 'node /skills/docdd/scripts/tracking.mjs step I001 "done"';
-export const asks = (p, cwd, ...calls) => { const out = stop({ cwd, transcript_path: transcript(p, ...calls.map((c) => (typeof c === 'string' ? { command: c, cwd } : { cwd, ...c }))) }); return out ? JSON.parse(out).reason : ''; };
+// What the hook asks for after these calls. The files the commands write are made first, dated before the
+// record, so that only the check of the session's calls sees them.
+export const asks = (p, cwd, ...calls) => {
+  for (const c of calls) {
+    const command = typeof c === 'string' ? c : c.command;
+    if (command && !/\b(?:rm|mkdir)\b/.test(command)) for (const w of shellWrites(command, cwd).writes) {
+      if (!w.prefix && w.path.startsWith(p.top) && !fs.existsSync(w.path) && fs.existsSync(path.dirname(w.path))) later(w.path, -3600);
+    }
+  }
+  return answer(p, cwd, ...calls);
+};
+export const answer = (p, cwd, ...calls) => { const out = stop({ cwd, transcript_path: transcript(p, ...calls.map((c) => (typeof c === 'string' ? { command: c, cwd } : { cwd, ...c }))) }); return out ? JSON.parse(out).reason : ''; };

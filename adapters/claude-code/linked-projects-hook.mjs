@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Claude Code SessionStart and UserPromptSubmit hook for docdd: news from linked projects (scripts/links.mjs).
 // At the start: which projects are linked, where their record is, and what happened there lately.
-// At each prompt: only commits made in a linked project since the last look, by someone other than this session.
+// At each prompt, and when a session starts again: commits made in a linked project since the last look, by someone other than this session.
 // Prints nothing where no group applies or nothing is new.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -45,7 +45,9 @@ if (start || !seen) {
     out.push(`- ${projectName(p)} (${p})${dirty ? `: ${dirty} uncommitted file(s)` : ''}`);
     out.push(...commits(p, '-3', '--since=14.days').map(show));
   }
-} else {
+}
+if (seen) {
+  const news = [];
   let session = null;
   for (const p of others) {
     if (!seen[p]) { seen[p] = []; continue; } // joined the group after the first look
@@ -53,10 +55,10 @@ if (start || !seen) {
     // Git forgets deleted branches after a while; asking about a forgotten commit would fail.
     const known = lines(gitWith(seen[p].join('\n'), p, 'cat-file', '--batch-check')).filter((l) => / commit /.test(l)).map((l) => l.split(' ')[0]);
     session ||= sessionCalls(input.transcript_path, input.cwd || process.cwd());
-    const fresh = commits(p, '-50', '--not', ...known).filter((c) => !committedAt(session.calls, c.at));
-    if (fresh.length) out.push(`- ${projectName(p)} (${p}):`, ...fresh.slice(0, 5).map(show));
+    const fresh = commits(p, '--not', ...known).filter((c) => !committedAt(session.calls, c.at));
+    if (fresh.length) news.push(`- ${projectName(p)} (${p}):`, ...fresh.slice(0, 5).map(show), ...(fresh.length > 5 ? [`  - and ${fresh.length - 5} more: git -C '${p}' log --branches -${fresh.length}`] : []));
   }
-  if (out.length) out.unshift('New commits in linked projects since your last message, not made by this session. Check whether they affect the current work:');
+  if (news.length) out.push('New commits in linked projects since your last message, not made by this session. Check whether they affect the current work:', ...news);
 }
 
 fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(others.map((p) => [p, [...new Set([...tips[p], ...(seen?.[p] || [])])].slice(0, 500)]))));
