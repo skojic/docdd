@@ -33,6 +33,11 @@ const CASES = [
   ['cd "$(mktemp -d)" && touch x.js; cd /w/bots; touch y.js; cd $nope; rm z', ['/w/bots/y.js']],
   ['(cd ../bots && npm test); touch y.js; $(cd /tmp); touch z', ['/w/shop/y.js', '/w/shop/z']],
   ["perl -0pi -e 's/a/b/' a.py; sed --in-place s/a/b/ b.py; perl -MList::Util -e 1 c.py; patch -p1 < x.patch", ['/w/shop/a.py', '/w/shop/b.py', '/w/shop']],
+  ['export P=/w; touch $P/a; if touch q; then echo; fi; timeout 5 touch t; env A=1 nice -n 5 touch n; while rm r; do x; done', ['/w/a', '/w/shop/q', '/w/shop/t', '/w/shop/n', '/w/shop/r']],
+  ['bash -c "echo hi > ../bots/q.py"; P=/w; sh -c "cd $P/bots && touch a"; touch b; eval "touch c"', ['/w/bots/q.py', '/w/bots/a', '/w/shop/b', '/w/shop/c']],
+  ["bash <<'E'\ncd ../bots\ntouch a\nE\nbash run.sh; bash -c", ['/w/bots/a']],
+  ['cp -t ../bots a.py; mv --target-directory=../bots b.py', ['/w/bots', '/w/bots', '/w/shop/b.py']],
+  ['echo x >| ../bots/a.txt; echo x >&out.txt; echo x >&2; echo y 2>&1; echo z 2>&-', ['/w/bots/a.txt', '/w/shop/out.txt']],
   ['rsync -a dist/ user@host:/var/www; cp a b:c', []],
   ["python3 -c 'import json; print(len(json.load(open(\"src/a.json\"))) > 3)'", []],
   ['cat > a.md <<"END-X"\nrm important.js\nEND-X\ntouch b; cat <<< "x"; cat <<E\nE\ntouch c', ['/w/shop/a.md', '/w/shop/b', '/w/shop/c']],
@@ -61,6 +66,15 @@ test('where a command writes a docdd record', () => {
   assert.deepEqual(r('T=/s/tracking.mjs; node $T check; node $T finish I001'), ['/w/shop']);
   assert.deepEqual(r('T() { node /s/tracking.mjs "$@"; }\ncd ../bots; T step I001 x'), ['/w/bots']);
   assert.deepEqual(r('T=/s/tracking.mjs; function trk { node $T "$@"; }\ntrk finish I001; trk check'), ['/w/shop']);
+  assert.deepEqual(r('export R=/w/bots; cd $R && node /s/tracking.mjs step I001 x'), ['/w/bots']);
+  assert.deepEqual(r("bash -c 'cd ../bots && node /s/tracking.mjs step I001 x'"), ['/w/bots']);
+  assert.deepEqual(r('cd "$(git rev-parse --show-toplevel)" && node /s/tracking.mjs step I001 x'), ['/unknown-folder']);
   assert.deepEqual(r('node /s/tracking.mjs --dir ../bots/documentation step I001 x'), ['/w/bots']);
   assert.deepEqual(r('node /s/tracking.mjs check | grep -v report; cat /s/tracking.mjs; grep step /s/tracking.mjs; node /s/tracking.mjs status'), []);
+});
+
+test('where a command commits', () => {
+  const c = (x) => run(x).commits;
+  assert.deepEqual(c('git -C ../bots commit -qm x; git -c a=b merge y; cd ../bots && gh pr merge 3 --squash'), ['/w/bots', '/w/shop', '/w/bots']);
+  assert.deepEqual(c('grep -r commit docs; echo "git merge"; git log --merges; git status'), []);
 });

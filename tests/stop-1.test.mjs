@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { groupOf } from '../scripts/links.mjs';
 import * as T from '../scripts/tracking.mjs';
-import { git, setup, later, stop, asks, STEP } from './helpers.mjs';
+import { git, setup, later, stop, asks, STEP, answer } from './helpers.mjs';
 
 test('stop: work in a project without a record is asked for in the shared record, until recorded there', () => {
   const p = setup();
@@ -48,4 +49,33 @@ test('stop: recording in one record leaves the others open; refused edits, scrat
   const wt = path.join(p.shop, '.claude', 'worktrees', 'x');
   assert.equal(asks(p, p.shop, { file: `${wt}/app.js` }, { file: `${wt}/documentation/iterations/I001.md` }), '', 'recorded in a worktree a tool made and removed');
   assert.match(asks(p, p.shop, { file: `${wt}/app.js` }), /app\.js/);
+});
+
+test('stop: tidying a worktree after recording is no work; recording behind an unknown cd counts', () => {
+  const p = setup();
+  fs.writeFileSync(path.join(p.bots, 'bot.py'), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', 'start');
+  const wt = path.join(p.top, 'work', 'fix');
+  const calls = [`git -C ${p.bots} worktree add -b fix ${wt}`, { file: `${wt}/bot.py` }, `cd ${p.shop} && ${STEP}`];
+  assert.equal(answer(p, p.shop, ...calls, `rm -rf ${wt}`, `mkdir -p ${wt}/tmp`), '');
+  assert.match(answer(p, p.shop, ...calls, `rm ${wt}/bot.py`), /shop-bots:bot\.py/);
+  assert.equal(answer(p, p.shop, { file: `${p.bots}/bot.py` }, `cd "$(git rev-parse --show-toplevel)" && ${STEP}`), '');
+});
+
+test('stop: other upper and lower case, submodules beside ignored files, projects without git', () => {
+  const p = setup();
+  if (fs.existsSync(p.bots.toUpperCase())) {
+    assert.equal(groupOf(path.join(p.top, 'SHOP'))?.here, p.shop);
+    assert.match(answer(p, p.shop, { file: path.join(p.top, 'SHOP-BOTS', 'q.py') }), /shop-bots:q\.py/);
+  }
+  git(p.other, 'commit', '-q', '--allow-empty', '-m', 'start');
+  git(p.bots, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', p.other, 'sm');
+  fs.writeFileSync(path.join(p.bots, '.gitignore'), '*.log\n');
+  const reason = answer(p, p.shop, { file: `${p.bots}/x.log` }, { file: `${p.bots}/sm/a` });
+  assert.ok(reason.includes('sm/a') && !reason.includes('x.log'), reason);
+
+  const files = path.join(p.top, 'shop-files');
+  fs.mkdirSync(files);
+  assert.equal(answer(p, p.shop, `rm -f ${files}/nothing`, `patch -d ${files} -p1 < x`), '');
+  fs.writeFileSync(path.join(files, 'a.txt'), 'x');
+  assert.match(answer(p, p.shop, `cd ${files} && patch -p1 < x`), /shop-files:/);
 });

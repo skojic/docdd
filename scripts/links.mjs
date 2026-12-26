@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+// native: gives the case on disk, as macOS takes /Code and /code for the same folder
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
 const expand = (p) => path.resolve(p.replace(/^~(?=\/|$)/, os.homedir()));
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
@@ -55,18 +56,31 @@ function members(pattern) {
     .map(real);
 }
 
+// The groups from the file, and what is wrong with it. A bad group is left out, so one mistake does not stop the rest.
+export function readLinks() {
+  const file = process.env.DOCDD_LINKS || path.join(os.homedir(), '.claude', 'linked-projects.json');
+  if (!fs.existsSync(file)) return { groups: [], problem: '' };
+  let config;
+  try { config = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return { groups: [], problem: `${file} cannot be read: ${e.message}` }; }
+  if (config && typeof config === 'object' && !Array.isArray(config) && config.groups === undefined) return { groups: [], problem: '' };
+  if (!Array.isArray(config?.groups)) return { groups: [], problem: `${file}: "groups" must be a list` };
+  const text = (x) => typeof x === 'string' && x !== '';
+  const good = (g) => !!g && typeof g === 'object' && (g.projects === undefined || (Array.isArray(g.projects) && g.projects.every(text))) && (g.record === undefined || text(g.record)) && !!(g.projects || g.record);
+  const bad = config.groups.flatMap((g, i) => (good(g) ? [] : [i + 1]));
+  return { groups: config.groups.filter(good), problem: bad.length ? `${file}: group ${bad.join(', ')} left out; each needs "projects" (a list of paths) and "record" (a path)` : '' };
+}
+
 // The projects linked to cwd, or null when it is in no group:
 //   projects   the main folder of every member present on this machine, of all groups cwd belongs to
 //   here       the member cwd belongs to; place: that member's folder in the checkout cwd is in
 //   recordOf   the project that holds the shared record for a member
 //   expects    whether a name could be a member, present or not
 export function groupOf(cwd) {
-  let config;
-  try { config = JSON.parse(fs.readFileSync(process.env.DOCDD_LINKS || path.join(os.homedir(), '.claude', 'linked-projects.json'), 'utf8')); } catch { return null; }
+  const config = readLinks();
   const at = real(cwd);
   const top = git(at, 'rev-parse', '--show-toplevel')?.trim();
   const rel = top ? path.relative(real(top), at) : '';
-  const groups = (config.groups || []).map((g) => {
+  const groups = config.groups.map((g) => {
     const patterns = [...(g.projects || []), ...(g.record ? [g.record] : [])];
     return { name: g.name, patterns, record: g.record ? real(expand(g.record)) : null, projects: [...new Set(patterns.flatMap(members))].sort() };
   });

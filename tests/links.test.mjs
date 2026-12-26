@@ -78,12 +78,14 @@ test('Affects without a group: a colon does not excuse a missing path', () => {
   const p = setup();
   const dir = path.join(p.shop, 'documentation');
   const f = T.create(dir, 'decision', 'X');
-  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n- shop-bots:bot.py\n'));
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## Question\n[\s\S]*$/, '## Question\nQ?\n\n## Option A\na\n\n## Option B\nb\n\n## Affects\n- app.js:handler\n- main.tf:x\n- https://x.y/z\n- shop-bots:bot.py\n'));
   T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
   fs.writeFileSync(path.join(p.bots, 'bot.py'), 'x');
   fs.writeFileSync(process.env.DOCDD_LINKS, '{}');
   const problems = T.check(dir).problems.join();
   assert.match(problems, /app\.js:handler, which does not exist/);
+  assert.match(problems, /main\.tf:x/); assert.match(problems, /https:/);
+  assert.match(T.check(dir).notes.join(), /not checked.*shop-bots:bot\.py/);
   assert.doesNotMatch(problems, /shop-bots/, 'a linked project cannot be checked without the group list');
 });
 

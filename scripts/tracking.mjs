@@ -159,7 +159,9 @@ export function walkProject(root, dir, onFile, starts = ['.']) {
     try { st = fs.statSync(p); } catch { return; }
     if (st.isDirectory()) {
       if (path.resolve(p) === recordDir) return;
-      for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+      let entries;
+      try { entries = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } // not readable
+      for (const e of entries) {
         if (e.name.startsWith('.')) continue;
         if (e.isDirectory() && IGNORE_DIRS.has(e.name)) continue;
         visit(path.join(p, e.name));
@@ -449,7 +451,7 @@ export function proposalSet(dir, id, status, note) {
 
 // ---------- check ----------
 export function check(dir, source = 'cli') {
-  const problems = [];
+  const problems = [], notes = [];
   const add = (where, what) => problems.push(`${where}: ${what}`);
   if (!fs.existsSync(dir)) return { code: 2, problems: [`${dir} does not exist; run init first`] };
   const info = recordInfo(dir);
@@ -461,9 +463,10 @@ export function check(dir, source = 'cli') {
   const affectsProblem = (p) => {
     const m = p.match(/^([\w.-]+):(.+)$/);
     if (exists(p)) return '';
-    // Without a group (CI, another machine) a project's name cannot be checked; a file's name before the colon is a mistake.
-    if (!m || (!group && (exists(m[1]) || /\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|md|json|html|css|sh|sql|toml|ya?ml)$/i.test(m[1])))) return 'does not exist (mark a deleted path "(removed)")';
-    if (!group) return '';
+    // Without a group (CI, another machine) a project cannot be checked, and the check says so. A URL, or a
+    // file's name (one dot) before the colon, is a mistake.
+    if (!m || m[2].startsWith('//') || (!group && (exists(m[1]) || /^[^.]+\.\w+$/.test(m[1])))) return 'does not exist (mark a deleted path "(removed)")';
+    if (!group) { notes.push(`not checked, no linked projects here: ${p}`); return ''; }
     const targets = group.projects.filter((x) => projectName(x) === m[1].toLowerCase()); // two may share a folder name
     // A member that is not on this machine cannot be checked; a name that fits no member is a mistake.
     if (!targets.length) return group.expects(m[1]) ? '' : `names a project that is not linked (linked: ${group.projects.map(projectName).join(', ')})`;
@@ -610,7 +613,7 @@ export function check(dir, source = 'cli') {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
     if (/<!--\s*fill/.test(text)) add(f, 'has unfilled <!-- fill --> sections');
   }
-  const result = { code: problems.length ? 1 : 0, problems };
+  const result = { code: problems.length ? 1 : 0, problems, notes };
   try { fs.appendFileSync(path.join(dir, 'check-log.jsonl'), JSON.stringify({ at: now(), source, pass: !problems.length, problems }) + '\n'); } catch {}
   return result;
 }
@@ -881,6 +884,7 @@ if (process.argv[1] && isMain()) {
         const r = check(dir);
         console.log(r.code === 0 ? 'PASS' : r.code === 1 ? `FAIL (${r.problems.length})` : 'CANNOT EVALUATE');
         for (const p of r.problems) console.log('- ' + p);
+        for (const n of new Set(r.notes)) console.log(`(${n})`);
         process.exit(r.code);
       }
       case 'metrics': console.log(JSON.stringify(metrics(dir), null, 2)); break;

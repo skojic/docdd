@@ -6,11 +6,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { inside } from '../../scripts/links.mjs';
 
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const RECORD_COMMANDS = /^(?:init|upgrade|new|step|finish|decide|supersede|answer|risk|proposal|report)$/;
 const real = (p) => {
-  try { return fs.realpathSync(p); } catch { /* removed, or not there yet: resolve the part that exists */ }
+  try { return fs.realpathSync.native(p); } catch { /* removed, or not there yet: resolve the part that exists */ }
   const up = path.dirname(p);
   return up === p ? p : path.join(real(up), path.basename(p));
 };
@@ -22,7 +23,7 @@ export function parse(command) {
   const text = command
     .replace(/(?<!<)<<-?\s*(["']?)([^\s"'<>;&|()]+)\1([^\n]*)\n((?:[^\n]*\n)*?)[ \t]*\2(?=\n|$)/g, (_, q, tag, rest, body) => { bodies.push(body); return ` <<HEREDOC${bodies.length - 1} ${rest}\n`; })
     .replace(/\\\n/g, ' ');
-  const token = /(?<=^|[\s;&|()])#[^\n]*|((?:(?<=^|[\s;&|()])\d)?(?:>>?&?|<<?<?)|&>>?)|((?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|\$\([^)]*\)|[^\s"';&|<>()\\])+)|(&&|\|\||[;\n|&()])/g;
+  const token = /(?<=^|[\s;&|()])#[^\n]*|((?:(?<=^|[\s;&|()])\d)?(?:>>?[&|]?|<<?<?)|&>>?)|((?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|\$\([^)]*\)|[^\s"';&|<>()\\])+)|(&&|\|\||[;\n|&()])/g;
   const parts = [[]];
   for (const [, op, word, end] of text.matchAll(token)) {
     if (op) parts.at(-1).push({ op });
@@ -35,26 +36,28 @@ export function parse(command) {
 
 const ALL_ARGS = new Set(['touch', 'rm', 'rmdir', 'mkdir', 'tee', 'mv', 'truncate', 'patch', 'chmod']);
 const LAST_ARG = new Set(['cp', 'ln', 'install', 'rsync', 'ditto']);
-const SCRIPT = /^(?:python[\d.]*|node|ruby|perl|bash|sh|zsh)$/;
+const SCRIPT = /^(?:python[\d.]*|node|ruby|perl)$/;
 const SCRIPT_WRITES = /open\([^)]*,\s*(?:mode=)?["'][wax]|\.write(?:_text|_bytes|Text|File|Sync)?\b|write(?:File|_text)|appendFile|rename|unlink|shutil|rmSync|cpSync|copyFile|mkdir/;
-const SHELL_WRITES = />\s*\S|\b(?:sed -i|tee|touch|rm|mv|cp|mkdir)\b/;
-const NOWHERE = '/unknown-folder'; // where a command is after `cd` to a place its text does not tell
+// Words before a command that do not change what it writes.
+const BEFORE = /^(?:do|then|else|if|elif|while|until|time|sudo|command|env|exec|nohup|nice|timeout|export|declare|local|readonly|typeset|\{|!)$/;
+export const NOWHERE = '/unknown-folder'; // where a command is after `cd` to a place its text does not tell
 
 // What a command does, as far as its text shows:
 //   writes     paths it writes to, each { path, prefix, guess }; prefix marks a glob, where path is the start of
 //              the name; guess a file an inline script names, which it may only read
 //   worktrees  git worktrees it adds, { path, from }
-//   records    folders in which it wrote a docdd record with tracking.mjs
-export function shellWrites(command, start) {
+//   records    folders in which it wrote a docdd record with tracking.mjs; NOWHERE when the text does not tell
+//   commits    folders in which it made commits
+export function shellWrites(command, start, known = []) {
   const { parts, bodies } = parse(command);
   let cwd = start;
-  const writes = [], worktrees = [], records = [];
+  const writes = [], worktrees = [], records = [], commits = [];
   // Shell functions that wrap tracking.mjs, named or in a variable: `t() { node $T "$@"; }`
   const held = [...command.matchAll(/\b(\w+)=["']?[^\s;"']*tracking\.mjs/g)].map((m) => m[1]);
   const wraps = (body) => /tracking\.mjs/.test(body) || held.some((v) => new RegExp(`\\$\\{?${v}\\b`).test(body));
   const wrappers = new Set([...command.matchAll(/(?:function\s+(\w+)|\b(\w+)\s*\(\s*\))\s*(?:\(\s*\))?\s*\{([^}]*)\}/g)].filter((m) => wraps(m[3])).map((m) => m[1] || m[2]));
   // Variables set in this command; a loop variable has several values. Anything else is unknown.
-  const vars = new Map(['HOME', 'TMPDIR'].map((n) => [n, process.env[n] ? [process.env[n]] : []]));
+  const vars = new Map(['HOME', 'TMPDIR'].map((n) => [n, process.env[n] ? [process.env[n]] : []]).concat(known));
   // Every use of a variable in a word has the same value; the limits keep long loops cheap.
   const values = (word) => {
     let all = [word];
@@ -86,13 +89,15 @@ export function shellWrites(command, start) {
       const target = tokens[i + 1]?.word;
       if (target === undefined) continue;
       i++; // the word after a redirect is its target
-      if (/>/.test(tokens[i - 1].op) && !/[<]|>&$/.test(tokens[i - 1].op)) add(target);
+      if (/>/.test(tokens[i - 1].op) && !tokens[i - 1].op.includes('<') && !(tokens[i - 1].op.endsWith('>&') && /^(?:\d+|-)$/.test(target))) add(target);
     }
     for (;;) {
       const set = words[0]?.match(/^([A-Za-z_]\w*)=([\s\S]*)$/);
       if (set) vars.set(set[1], /\$\(|`/.test(set[2]) ? [] : values(set[2]));
-      else if (!/^(?:do|then|else|time|sudo|command|env|\{|!)$/.test(words[0] || '')) break;
-      words.shift();
+      else if (words[0] === 'function') words.shift(); // and its name
+      else if (!BEFORE.test(words[0] || '')) break;
+      const word = words.shift();
+      if (!set && /^(?:env|nice|timeout|sudo|export|declare|local|readonly|typeset)$/.test(word)) while (/^-|^\d+(?:\.\d+)?[smhd]?$/.test(words[0] || '')) words.shift();
     }
     const [name = '', ...rest] = words;
     const args = rest.filter((x) => x && !x.startsWith('-'));
@@ -110,22 +115,32 @@ export function shellWrites(command, start) {
       const own = words.slice(script + 1);
       const flag = own.findIndex((w) => /^--dir(?:=|$)/.test(w));
       const dir = flag >= 0 && (own[flag].includes('=') ? own.splice(flag, 1)[0].slice(6) : own.splice(flag, 2)[1]);
-      if (RECORD_COMMANDS.test(own[0] || '')) records.push(dir ? path.dirname(at(dir)[0]?.path || cwd) : cwd);
+      if (RECORD_COMMANDS.test(own[0] || '')) {
+        const to = dir && at(dir)[0];
+        records.push(!dir ? cwd : to && !to.cut ? path.dirname(to.path) : NOWHERE);
+      }
       continue;
     }
 
     if (tool === 'git') {
       const here = cwd;
       let g = rest;
-      while (g[0]?.startsWith('-')) { if (g[0] === '-C') cwd = at(g[1] || '.')[0]?.path || cwd; g = g.slice(/^-[Cc]$/.test(g[0]) ? 2 : 1); }
+      while (g[0]?.startsWith('-')) { if (g[0] === '-C') cwd = at(g[1] || '.')[0]?.path || NOWHERE; g = g.slice(/^-[Cc]$/.test(g[0]) ? 2 : 1); }
       if (g[0] === 'worktree' && g[1] === 'add') {
         const to = g.slice(2).filter((x, i, l) => !x.startsWith('-') && !/^-[bB]$/.test(l[i - 1] || ''))[0];
         worktrees.push(...(to ? at(to) : []).filter((t) => !t.cut).map((t) => ({ path: t.path, from: cwd })));
-      } else if (g[0] === 'apply') add('.');
+      } else if (/^(?:commit|merge|rebase|cherry-pick|revert|am|pull)$/.test(g[0] || '')) commits.push(cwd);
+      else if (g[0] === 'apply') add('.');
       else if (/^(?:mv|rm)$/.test(g[0] || '')) g.slice(1).filter((x) => !x.startsWith('-')).forEach((x) => add(x));
       cwd = here;
-    } else if (tool === 'patch' && !args.length) add('.');
-    else if (ALL_ARGS.has(tool)) args.slice(tool === 'chmod' ? 1 : 0).forEach((x) => add(x));
+    } else if (tool === 'gh' && args[0] === 'pr' && args[1] === 'merge') commits.push(cwd);
+    else if (tool === 'patch' && !args.length) add('.');
+    else if (/^(?:cp|mv|ln|install)$/.test(tool) && rest.some((x) => /^(?:-t|--target-directory)/.test(x))) { // the target comes first
+      const i = rest.findIndex((x) => /^(?:-t|--target-directory)/.test(x));
+      const to = rest[i].replace(/^(?:-t|--target-directory=?)/, '') || rest[i + 1];
+      if (to) add(to);
+      if (tool === 'mv') args.filter((x) => x !== to).forEach((x) => add(x));
+    } else if (ALL_ARGS.has(tool)) args.slice(tool === 'chmod' ? 1 : 0).forEach((x) => add(x));
     else if (LAST_ARG.has(tool)) { if (args.length > 1 && !/^(?:[\w.-]+@)?[\w.-]+:/.test(args.at(-1))) add(args.at(-1)); } // host:path is another machine
     else if (/^(?:sed|perl|ruby)$/.test(tool) && rest.some((x) => /^(?:-[a-zA-Z0-9]*i|--in-place)/.test(x) && !/^-[MI]/.test(x))) {
       // The script is the value of -e or -f, else the first argument. `-i ''` leaves an empty word, already dropped.
@@ -135,13 +150,20 @@ export function shellWrites(command, start) {
     } else if (rest.some((x) => /^--(?:write|fix)$/.test(x))) add('.');
     else if (/^(?:npm|pnpm|yarn)$/.test(tool) && !rest.some((x) => /^(?:-g|--global)$/.test(x))) {
       if (/^(?:add|remove|uninstall|update|version)$/.test(args[0] || '') || (/^(?:i|install)$/.test(args[0] || '') && args.length > 1)) add('package.json');
+    } else if (/^(?:bash|sh|zsh|eval)$/.test(tool)) { // a command inside a command
+      const c = rest.findIndex((x) => /^-[a-z]*c$/.test(x));
+      const inner = tool === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : bodies[tokens.find((t) => /^HEREDOC\d+$/.test(t.word || ''))?.word.slice(7)];
+      if (inner && inner.length < command.length) {
+        const r = shellWrites(inner, cwd, [...vars]);
+        writes.push(...r.writes); worktrees.push(...r.worktrees); records.push(...r.records); commits.push(...r.commits);
+      }
     } else if (SCRIPT.test(tool)) {
       // An inline script that writes may touch the files it names: a path, or a bare name it opens or assigns.
       const inline = rest.some((x) => /^-[a-z]*[ce]$/.test(x)) ? rest.join('\n') : bodies[tokens.find((t) => /^HEREDOC\d+$/.test(t.word || ''))?.word.slice(7)] || '';
-      if ((/sh$/.test(tool) ? SHELL_WRITES : SCRIPT_WRITES).test(inline)) for (const m of inline.matchAll(/["'`]([^"'`\s]*\/[^"'`\n]*)["'`]|(?:[\w.]=|\w\()\s*["'`]([\w.-]+\.\w{1,5})["'`]/g)) if (!(m[1] || m[2]).includes('://')) add(m[1] || m[2], true);
+      if (SCRIPT_WRITES.test(inline)) for (const m of inline.matchAll(/["'`]([^"'`\s]*\/[^"'`\n]*)["'`]|(?:[\w.]=|\w\()\s*["'`]([\w.-]+\.\w{1,5})["'`]/g)) if (!(m[1] || m[2]).includes('://')) add(m[1] || m[2], true);
     }
   }
-  return { writes, worktrees, records };
+  return { writes, worktrees, records, commits };
 }
 
 // ---------- transcript ----------
@@ -159,7 +181,7 @@ function transcripts(file) {
   return texts.join('\n');
 }
 
-// The session's calls in time order: { writes, records, commits, from, to }. records: folders where docdd's own commands ran.
+// The session's calls in time order: { writes, records, commits, from, to }. records and commits are folders.
 export function sessionCalls(transcript, startCwd) {
   const calls = [];
   const worktrees = [];
@@ -183,13 +205,14 @@ export function sessionCalls(transcript, startCwd) {
       const command = typeof c.input?.command === 'string' ? c.input.command : '';
       const file = FILE_TOOLS.has(c.name) ? c.input?.file_path || c.input?.notebook_path : '';
       if (!file && !command) continue;
-      const call = { file: !!file, from: time, to: time, failed: false, writes: [], records: [], commits: /\b(?:commit|merge|rebase|cherry-pick|revert|am)\b/.test(command) };
+      const call = { file: !!file, from: time, to: time, failed: false, writes: [], records: [], commits: [] };
       if (file) call.writes.push({ path: path.resolve(cwd, file) });
       else {
-        let shell = { writes: [], worktrees: [], records: [] };
+        let shell = { writes: [], worktrees: [], records: [], commits: [] };
         try { shell = shellWrites(command, cwd); } catch { /* a command it cannot read must not stop the hook */ }
         call.writes = shell.writes;
         call.records = shell.records.map(real);
+        call.commits = shell.commits.map(real);
         worktrees.push(...shell.worktrees.map((w) => ({ path: real(w.path), from: real(w.from) })));
       }
       call.writes = call.writes.map((w) => ({ ...w, path: w.path.endsWith(path.sep) ? real(w.path) + path.sep : real(w.path) }));
@@ -200,5 +223,8 @@ export function sessionCalls(transcript, startCwd) {
   return { calls: calls.sort((a, b) => a.from - b.from), worktrees };
 }
 
-// True when one of the session's commit, merge or similar commands was running at time t.
-export const committedAt = (calls, t) => calls.some((c) => c.commits && t >= c.from - 2000 && t <= c.to + 2000);
+// True when the session was committing in one of these folders, or in a worktree made from one, at time t.
+export const committedAt = ({ calls, worktrees }, t, folders) => {
+  const all = [...folders, ...worktrees.filter((w) => folders.some((f) => inside(w.from, f))).map((w) => w.path)];
+  return calls.some((c) => t >= c.from - 2000 && t <= c.to + 2000 && c.commits.some((d) => all.some((f) => inside(d, f) || inside(f, d))));
+};

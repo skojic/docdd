@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import * as T from '../scripts/tracking.mjs';
 import { groupOf } from '../scripts/links.mjs';
-import { git, setup, later, hook, stop, asks, STEP } from './helpers.mjs';
+import { git, setup, later, transcript, hook, stop, asks, answer, STEP } from './helpers.mjs';
 
 test('stop: only a real write to the record counts as recording', () => {
   const p = setup();
@@ -66,4 +67,36 @@ test('news: a cut list says so, and a session that starts again hears what it mi
   for (let i = 0; i < 8; i++) { fs.writeFileSync(path.join(p.bots, 'a'), `${i}`); git(p.bots, 'commit', '-q', '-a', '-m', `next${i}`); }
   assert.match(news('SessionStart'), /New commits[\s\S]*next7[\s\S]*and 3 more/);
   assert.equal(news('UserPromptSubmit'), '');
+});
+
+test('news: only real commits of this session are left out; other projects are remembered; hundreds of branches', () => {
+  const p = setup();
+  const news = (cwd, event = 'UserPromptSubmit', ...calls) => hook('linked-projects-hook.mjs', { hook_event_name: event, session_id: 'k', cwd, transcript_path: transcript(p, ...calls) });
+  const commit = (name) => { fs.writeFileSync(path.join(p.bots, name), 'x'); git(p.bots, 'add', '.'); git(p.bots, 'commit', '-q', '-m', name); };
+  commit('start'); news(p.shop, 'SessionStart');
+  commit('others');
+  assert.match(news(p.shop, undefined, { command: 'grep -r commit docs', at: 0 }), /others/);
+  commit('mine');
+  assert.equal(news(p.shop, undefined, { command: `cd ${p.bots} && git commit -qam mine`, at: 0 }), '');
+  news(p.bots);
+  commit('while-away');
+  assert.match(news(p.shop), /while-away/);
+
+  const tree = git(p.bots, 'rev-parse', 'HEAD^{tree}').trim();
+  const now = Math.floor(Date.now() / 1000);
+  let feed = '';
+  for (let i = 0; i < 520; i++) feed += `commit refs/heads/b${i}\ncommitter T <t@example.com> ${now} +0000\ndata 4\n${1000 + i}\nM 040000 ${tree} \n\n`;
+  execFileSync('git', ['fast-import', '--quiet'], { cwd: p.bots, input: feed });
+  assert.match(news(p.shop), /and 515 more/);
+  assert.equal(news(p.shop), '');
+});
+
+test('a mistake in the group list: named at the start, and nothing else breaks', () => {
+  const p = setup();
+  for (const [text, says] of [['null', /must be a list/], ['{"groups":{"shop":{}}}', /must be a list/], ['{', /cannot be read/], [JSON.stringify({ groups: [null, { projects: [3] }, { name: 'shop', record: p.shop, projects: [p.bots] }] }), /group 1, 2 left out[\s\S]*shop-bots/]]) {
+    fs.writeFileSync(process.env.DOCDD_LINKS, text);
+    assert.equal(T.check(path.join(p.shop, 'documentation')).code, 0);
+    assert.equal(answer(p, p.shop, 'ls'), '');
+    assert.match(hook('linked-projects-hook.mjs', { hook_event_name: 'SessionStart', session_id: 'w', cwd: p.shop }), says);
+  }
 });

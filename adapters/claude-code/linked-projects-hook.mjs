@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { groupOf, git, gitWith, projectName } from '../../scripts/links.mjs';
+import { groupOf, git, gitWith, projectName, checkouts, readLinks } from '../../scripts/links.mjs';
 import { recordInfo, openIterations } from '../../scripts/tracking.mjs';
 import { sessionCalls, committedAt } from './session.mjs';
 
@@ -14,10 +14,12 @@ const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
 let input = {};
 try { input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { process.exit(0); }
+const start = input.hook_event_name !== 'UserPromptSubmit';
+const { problem } = readLinks();
+if (start && problem) console.log(`Linked projects: ${problem}`);
 const group = groupOf(input.cwd || process.cwd());
 if (!group || group.projects.length < 2) process.exit(0);
 
-const start = input.hook_event_name !== 'UserPromptSubmit';
 const stateDir = process.env.DOCDD_STATE || path.join(os.homedir(), '.claude', 'state', 'linked-projects');
 const stateFile = path.join(stateDir, `${String(input.session_id || 'none').replace(/[^\w-]/g, '')}.json`);
 fs.mkdirSync(stateDir, { recursive: true });
@@ -55,13 +57,17 @@ if (seen) {
     // Git forgets deleted branches after a while; asking about a forgotten commit would fail.
     const known = lines(gitWith(seen[p].join('\n'), p, 'cat-file', '--batch-check')).filter((l) => / commit /.test(l)).map((l) => l.split(' ')[0]);
     session ||= sessionCalls(input.transcript_path, input.cwd || process.cwd());
-    const fresh = commits(p, '--not', ...known).filter((c) => !committedAt(session.calls, c.at));
+    const folders = checkouts(p);
+    const fresh = commits(p, '--not', ...known).filter((c) => !committedAt(session, c.at, folders));
     if (fresh.length) news.push(`- ${projectName(p)} (${p}):`, ...fresh.slice(0, 5).map(show), ...(fresh.length > 5 ? [`  - and ${fresh.length - 5} more: git -C '${p}' log --branches -${fresh.length}`] : []));
   }
   if (news.length) out.push('New commits in linked projects since your last message, not made by this session. Check whether they affect the current work:', ...news);
 }
 
-fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(others.map((p) => [p, [...new Set([...tips[p], ...(seen?.[p] || [])])].slice(0, 500)]))));
+fs.writeFileSync(stateFile, JSON.stringify({
+  ...seen, // also the project the session is in now: it may move on and look back
+  ...Object.fromEntries(others.map((p) => [p, [...new Set([...tips[p], ...(seen?.[p] || []).slice(0, 500)])]])),
+}));
 if (start) for (const f of fs.readdirSync(stateDir)) { // sessions long gone
   const p = path.join(stateDir, f);
   try { if (Date.now() - fs.statSync(p).mtimeMs > 14 * 864e5) fs.unlinkSync(p); } catch { /* another session removed it */ }

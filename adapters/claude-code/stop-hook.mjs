@@ -11,10 +11,11 @@
 // left alone. Returns early when stop_hook_active is set, so it never loops.
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { check, recordInfo, walkProject, parseCodeMap, openIterations, isIgnoredPath } from '../../scripts/tracking.mjs';
-import { groupOf, git, gitWith, projectName, checkouts, inside } from '../../scripts/links.mjs';
-import { sessionCalls } from './session.mjs';
+import { groupOf, git, projectName, checkouts, inside } from '../../scripts/links.mjs';
+import { sessionCalls, NOWHERE } from './session.mjs';
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
@@ -22,7 +23,7 @@ let input = {};
 try { input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { process.exit(0); }
 if (input.stop_hook_active) process.exit(0);
 
-const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
 const docs = (p) => path.join(p, 'documentation');
 const hasRecord = (p) => !!p && fs.existsSync(docs(p)) && !!recordInfo(docs(p));
 
@@ -67,14 +68,20 @@ function locate({ path: p, prefix }) {
 // other rights; a later change keeps it true. In a folder or behind a glob, only changes during the call count.
 const listed = new Map();
 const ctime = (p) => { try { return fs.lstatSync(p).ctimeMs; } catch { return 0; } };
-function changedBy(call, w, { folder, file }) {
-  if (call.file || !fs.existsSync(folder)) return true; // a file tool; or a worktree that is gone
+function changedBy(call, w, { project, folder, file }) {
+  if (call.file) return true;
+  const known = (d) => !!git(d, 'log', '--all', '-1', '--format=%h', '--', file);
+  if (!fs.existsSync(folder)) return !!file && !w.guess && known(project.folders[0]); // a worktree that is gone
   const from = call.from - 1000;
   const target = path.join(folder, file);
   if (!w.prefix && fs.existsSync(target) && !fs.statSync(target).isDirectory()) return ctime(target) >= from;
-  if (w.guess || git(folder, 'rev-parse', '--git-dir') === null) return !w.guess;
-  if (!w.prefix && !fs.existsSync(target)) return !!git(folder, 'log', '--all', '-1', '--format=%h', '--', file); // deleted: work when git knew it
-  if (!listed.has(folder)) listed.set(folder, (git(folder, 'ls-files', '-z', '-co', '--exclude-standard') || '').split('\0').filter(Boolean).map((f) => [f, ctime(path.join(folder, f))]));
+  if (w.guess) return false;
+  if (!w.prefix && !fs.existsSync(target)) return known(folder); // deleted: work when git knew it
+  if (!listed.has(folder)) {
+    let files = git(folder, 'ls-files', '-z', '-co', '--exclude-standard')?.split('\0').filter(Boolean);
+    if (!files) walkProject(folder, docs(folder), (f) => (files ||= []).push(path.relative(folder, f)));
+    listed.set(folder, (files || []).map((f) => [f, ctime(path.join(folder, f))]));
+  }
   return listed.get(folder).some(([f, t]) => (w.prefix ? f.startsWith(file) : !file || inside(f, file)) && t >= from && t <= call.to + 2000);
 }
 // A failed command may have recorded before its later part failed: then the record changed meanwhile.
@@ -96,7 +103,10 @@ for (const call of calls) {
   }
   const notes = [
     ...wrote.filter((w) => w.project.record === w.project && inside(w.file, 'documentation')),
-    ...call.records.flatMap((folder) => locate({ path: folder })).filter((w) => w.project.record === w.project),
+    ...call.records.flatMap((folder) => (inside(folder, NOWHERE)
+      // The text does not tell where: the record that changed meanwhile.
+      ? projects.filter((p) => p.record === p).flatMap((project) => project.folders.filter((f) => hasRecord(f) && recordTouched(call, f)).map((f) => ({ project, folder: f })))
+      : locate({ path: folder }))).filter((w) => w.project.record === w.project),
   ];
   // A command that changes files and records them in one go counts as recorded.
   for (const { project, folder } of notes) {
@@ -108,9 +118,13 @@ for (const call of calls) {
 
 // Files git ignores (logs, local state) are not work.
 for (const [project, files] of pending) {
-  const names = [...files].filter((f) => f !== '.');
-  const ignored = names.length ? gitWith(names.join('\0'), project.folders[0], 'check-ignore', '-z', '--stdin') : '';
-  for (const f of (ignored || '').split('\0')) files.delete(f);
+  const ignored = (names) => {
+    if (!names.length) return [];
+    const r = spawnSync('git', ['check-ignore', '-z', '--stdin'], { cwd: project.folders[0], input: names.join('\0'), encoding: 'utf8' });
+    if (r.status > 1 && names.length > 1) return names.flatMap((n) => ignored([n])); // one in a submodule spoils the whole question
+    return r.status === 0 ? r.stdout.split('\0') : [];
+  };
+  for (const f of ignored([...files].filter((f) => f !== '.'))) files.delete(f);
 }
 
 // ---------- (b) uncommitted files newer than the record ----------
