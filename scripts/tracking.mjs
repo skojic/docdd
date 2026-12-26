@@ -460,7 +460,7 @@ export function check(dir, source = 'cli') {
   const group = groupOf(root);
   const affectsProblem = (p) => {
     const m = p.match(/^([\w.-]+):(.+)$/);
-    if (!m || !group) return m || exists(p) ? '' : 'does not exist (mark a deleted path "(removed)")';
+    if (!m || !group || exists(p)) return exists(p) ? '' : 'does not exist (mark a deleted path "(removed)")';
     const target = group.projects.find((x) => projectName(x) === m[1].toLowerCase());
     // A member that is not on this machine cannot be checked; a name that fits no member is a mistake.
     if (!target) return group.expects(m[1]) ? '' : `names a project that is not linked (linked: ${group.projects.map(projectName).join(', ')})`;

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { groupOf, git, projectName } from '../../scripts/links.mjs';
 import { recordInfo, openIterations } from '../../scripts/tracking.mjs';
-import { sessionCalls } from './session.mjs';
+import { sessionCalls, committedAt } from './session.mjs';
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
@@ -52,7 +52,7 @@ if (start || !seen) {
     const known = seen[p].filter((sha) => git(p, 'cat-file', '-e', `${sha}^{commit}`) !== null);
     if (tips[p].every((sha) => known.includes(sha))) continue;
     session ||= sessionCalls(input.transcript_path, input.cwd || process.cwd());
-    const fresh = commits(p, '-50', '--not', ...known).filter((c) => !session.committedAt(p, c.at));
+    const fresh = commits(p, '-50', '--not', ...known).filter((c) => !committedAt(session.calls, c.at));
     if (fresh.length) out.push(`- ${projectName(p)} (${p}):`, ...fresh.slice(0, 5).map(show));
   }
   if (out.length) out.unshift('New commits in linked projects since your last message, not made by this session. Check whether they affect the current work:');

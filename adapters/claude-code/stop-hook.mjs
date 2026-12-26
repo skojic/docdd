@@ -1,23 +1,20 @@
 #!/usr/bin/env node
-// Claude Code Stop hook for docdd.
-// Keeps the session from ending while a record fails its check, or while files changed after the
-// record that owns them was last updated. Which files:
-//  - in the project the session runs in: every uncommitted file, and what this session committed;
-//  - in linked projects (scripts/links.mjs) and other git worktrees: only what this session changed.
-// What this session changed must be recorded by this session: another one writing in a shared record does not cover it.
-// A project's owner is its own documentation/ record, else the record of its group. A project with
-// neither is left alone, and so is any documentation/ folder without the marker.
-// Without git, file times are compared (code-map.md paths if present, else the project minus hidden,
-// dependency and build folders). Returns early when stop_hook_active is set, so it asks once and never loops.
+// Claude Code Stop hook for docdd. Asks once, before the session ends, when
+//  (a) the project's record fails `tracking.mjs check`;
+//  (b) the project has uncommitted files newer than its newest documentation file (file times without git:
+//      code-map.md paths if present, else the project minus hidden, dependency and build folders); or
+//  (c) this session wrote files in a project, or in one linked to it (scripts/links.mjs), after it last
+//      wrote the record that owns that project: its own documentation/, else the one of its group.
+// (c) looks only at the session's own calls (session.mjs), so it holds after commits, merges and in
+// git worktrees. It may ask when there was nothing worth recording; the answer is then one step saying so.
+// Projects without a record of their own or of a group, and documentation/ folders without the marker, are
+// left alone. Returns early when stop_hook_active is set, so it never loops.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { check, recordInfo, walkProject, parseCodeMap, openIterations, isIgnoredPath } from '../../scripts/tracking.mjs';
-import { groupOf, git, projectName, checkouts } from '../../scripts/links.mjs';
+import { groupOf, git, projectName, checkouts, inside } from '../../scripts/links.mjs';
 import { sessionCalls } from './session.mjs';
-
-// A commit this soon after the last record update is the commit of the work just recorded.
-const COMMIT_GRACE_MS = 5 * 60e3;
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
@@ -28,115 +25,106 @@ if (input.stop_hook_active) process.exit(0);
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 const docs = (p) => path.join(p, 'documentation');
 const hasRecord = (p) => !!p && fs.existsSync(docs(p)) && !!recordInfo(docs(p));
-const mtime = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } };
 
 const cwd = real(input.cwd || process.cwd());
 const group = groupOf(cwd);
 const top = git(cwd, 'rev-parse', '--show-toplevel')?.trim();
 const place = [cwd, top && real(top)].find(hasRecord) || group?.place || (top ? real(top) : cwd);
-const session = sessionCalls(input.transcript_path, cwd);
 
-// ---------- what is there ----------
-// Uncommitted files, relative to the folder; null without git.
-function uncommitted(folder) {
-  const prefix = git(folder, 'rev-parse', '--show-prefix')?.trim();
-  const out = prefix === undefined ? null : git(folder, 'status', '--porcelain', '-z', '--untracked-files=all', '--', '.');
-  if (out === null) return null;
+// ---------- the projects and the record that owns each ----------
+const own = { name: projectName(group?.here || checkouts(place)[0]), folders: [...new Set([place, ...checkouts(place)])] };
+const projects = [own, ...(group?.projects || []).filter((p) => p !== group.here && !own.folders.includes(p)).map((p) => ({ name: projectName(p), folders: checkouts(p) }))];
+for (const p of projects) p.record = p.folders.some(hasRecord) ? p : projects.find((o) => o.folders.includes(group?.record) && o.folders.some(hasRecord));
+if (!projects.some((p) => p.record)) process.exit(0);
+
+// ---------- (c) what this session wrote, and whether it recorded it afterwards ----------
+const { calls, worktrees } = sessionCalls(input.transcript_path, cwd);
+// The project and folder a written path lies in; the deepest folder wins, as a worktree may lie inside a checkout.
+function locate({ path: p, prefix }) {
+  const places = projects.flatMap((project) => project.folders.map((folder) => ({ project, folder })));
+  // Worktrees that were removed after the merge: known from the command that made them, else from the
+  // name <project>-<branch>.
+  for (const w of worktrees) {
+    const project = places.find((x) => inside(w.from, x.folder))?.project;
+    if (project && !places.some((x) => x.folder === w.path)) places.push({ project, folder: w.path });
+  }
+  const found = places.filter((x) => inside(p, x.folder)).sort((a, b) => b.folder.length - a.folder.length)[0];
+  if (found) return [{ ...found, file: path.relative(found.folder, p) }];
+  if (prefix) return places.filter((x) => x.folder.startsWith(p)).map((x) => ({ ...x, file: '' }));
+  const segments = p.split(path.sep);
+  for (const project of [...projects].sort((a, b) => b.name.length - a.name.length)) {
+    const i = segments.findIndex((s, n) => projectName(s).startsWith(`${project.name}-`) && !fs.existsSync(segments.slice(0, n + 1).join(path.sep)));
+    if (i > 0) return [{ project, folder: segments.slice(0, i + 1).join(path.sep), file: segments.slice(i + 1).join(path.sep) }];
+  }
+  return [];
+}
+const pending = new Map(projects.map((p) => [p, new Set()]));
+const recorded = new Map(); // project with a record → folder of the copy this session wrote last, and when
+for (const call of calls) {
+  const wrote = call.writes.flatMap(locate);
+  for (const { project, file } of wrote) {
+    if (project.record === project && inside(file, 'documentation')) continue;
+    if (isIgnoredPath(file) || /^\.(?:DS_Store|env(?:\..*)?|dev\.vars(?:\..*)?)$/.test(path.basename(file))) continue; // local files, never work
+    pending.get(project).add(file || '.');
+  }
+  if (call.failed) continue;
+  const notes = [
+    ...wrote.filter((w) => w.project.record === w.project && inside(w.file, 'documentation')),
+    ...call.records.flatMap((folder) => locate({ path: folder })).filter((w) => w.project.record === w.project),
+  ];
+  // A command that changes files and records them in one go counts as recorded.
+  for (const { project, folder } of notes) {
+    recorded.set(project, { folder, at: call.to });
+    for (const p of projects) if (p.record === project) pending.get(p).clear();
+  }
+}
+
+// ---------- (b) uncommitted files newer than the record ----------
+function newerThanRecord() {
+  if (!hasRecord(place)) return { files: [], how: '' };
+  let since = recorded.get(own)?.at || 0;
+  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.md')) since = Math.max(since, fs.statSync(p).mtimeMs); } };
+  walk(docs(place));
+  const newer = (f) => { try { return path.basename(f) !== '.DS_Store' && fs.statSync(path.join(place, f)).mtimeMs > since; } catch { return false; } };
+  const prefix = git(place, 'rev-parse', '--show-prefix')?.trim();
+  const status = prefix === undefined ? null : git(place, 'status', '--porcelain', '-z', '--untracked-files=all', '--', '.');
+  if (status === null) {
+    const files = [];
+    const mapFile = path.join(docs(place), 'code-map.md');
+    const mapped = fs.existsSync(mapFile) ? parseCodeMap(fs.readFileSync(mapFile, 'utf8')).map((r) => r.Path).filter((p) => p && !isIgnoredPath(p)) : [];
+    walkProject(place, docs(place), (file) => files.push(path.relative(place, file)), mapped.length ? mapped : ['.']);
+    return { files: files.filter(newer), how: ' (no git: compared file times)' };
+  }
   const files = [];
-  const entries = out.split('\0');
+  const entries = status.split('\0');
   for (let i = 0; i < entries.length; i++) {
     if (!entries[i]) continue;
-    if (!entries[i].endsWith('/')) files.push(entries[i].slice(3).slice(prefix.length)); // a folder here is another repository
+    files.push(entries[i].slice(3).slice(prefix.length));
     if (/^[RC]/.test(entries[i])) i++; // the old name follows
   }
-  return files;
-}
-// Files of commits this session made in the folder, with the commit's time.
-function committed(folder) {
-  const log = git(folder, '-c', 'core.quotepath=off', 'log', '--no-merges', '--since=30.days', '--format=%x00%at', '--name-only', '--relative', '--', '.') || '';
-  return log.split('\0').slice(1).flatMap((block) => {
-    const [at, ...names] = block.split('\n').filter(Boolean);
-    return session.committedAt(folder, Number(at) * 1000) ? names.map((name) => ({ name, at: Number(at) * 1000 })) : [];
-  });
-}
-// When the record was last written. A checkout stamps files with the current time, so a file that is
-// committed counts no later than the last commit of the record.
-function recordTime(folder) {
-  const open = uncommitted(folder);
-  const last = open && Number(git(folder, 'log', '-1', '--format=%ct', '--', 'documentation')?.trim() || 0) * 1000;
-  let t = 0;
-  const walk = (d) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.name.endsWith('.md')) t = Math.max(t, last && !open.includes(path.relative(folder, p)) ? Math.min(mtime(p), last) : mtime(p));
-    }
-  };
-  walk(docs(folder));
-  return t;
-}
-// since: when the record was last written by anyone; mine: when this session last wrote it.
-// committedSince: the same for commits. In the record's own project a session may commit work that
-// another one did and recorded, so there any update of the record counts.
-function changedIn(folder, since, mine, committedSince, everything) {
-  const own = hasRecord(folder);
-  const counts = (f) => path.basename(f) !== '.DS_Store' && !(own && f.startsWith('documentation/'));
-  const keep = (f) => {
-    const t = mtime(path.join(folder, f));
-    return counts(f) && ((t > mine && session.changed(folder, t)) || (everything && t > since));
-  };
-  const open = uncommitted(folder);
-  if (open === null) {
-    const files = [];
-    const mapFile = path.join(docs(folder), 'code-map.md');
-    const mapped = own && fs.existsSync(mapFile) ? parseCodeMap(fs.readFileSync(mapFile, 'utf8')).map((r) => r.Path).filter((p) => p && !isIgnoredPath(p)) : [];
-    walkProject(folder, own ? docs(folder) : path.join(folder, '.none'), (file) => files.push(path.relative(folder, file)), mapped.length ? mapped : ['.']);
-    return { how: ' (no git: compared file times)', files: files.filter(keep) };
-  }
-  const late = committed(folder).filter((c) => counts(c.name) && c.at > committedSince + COMMIT_GRACE_MS && mtime(path.join(folder, c.name)) > committedSince).map((c) => c.name);
-  return { how: '', files: [...new Set([...open.filter(keep), ...late])] };
+  return { files: files.filter((f) => !f.endsWith('/') && !f.startsWith('documentation/') && newer(f)), how: '' };
 }
 
-// ---------- which project belongs to which record ----------
-const here = { name: projectName(group?.here || checkouts(place)[0]), folders: [place, ...checkouts(place).filter((c) => c !== place)] };
-const siblings = (group?.projects || []).filter((p) => p !== group.here && !here.folders.includes(p)).map((p) => ({ name: projectName(p), folders: checkouts(p) }));
-const all = [here, ...siblings];
-session.tellApart(all.flatMap((p) => p.folders));
-const owners = new Map(); // project that holds the record → projects recorded there
-for (const project of all) {
-  const owner = project.folders.some(hasRecord) ? project : all.find((p) => p.folders.includes(group?.record) && p.folders.some(hasRecord));
-  if (owner) owners.set(owner, [...(owners.get(owner) || []), project]);
-}
-
+// ---------- ask ----------
 const skill = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const requests = [];
-for (const [owner, projects] of owners) {
-  // The copy of the record in use: where the session runs, or a worktree it wrote in, whichever is newer.
-  const copies = owner.folders.filter(hasRecord).filter((f, i) => i === 0 || session.workedIn(f)).map((f) => ({ f, t: recordTime(f) })).sort((a, b) => b.t - a.t);
-  const { f: root, t: since } = copies[0];
+for (const owner of new Set(projects.map((p) => p.record).filter(Boolean))) {
+  const { files, how } = owner === own ? newerThanRecord() : { files: [], how: '' };
+  const changed = [...new Set([...files, ...projects.filter((p) => p.record === owner).flatMap((p) => [...pending.get(p)].map((f) => (p === owner ? f : `${p.name}:${f}`)))])];
+  // A record in another project may be half-written by another session; it concerns this one only after work on it.
+  if (owner !== own && !changed.length && !recorded.has(owner)) continue;
+  const used = recorded.get(owner)?.folder;
+  const root = hasRecord(used) ? used : owner === own && hasRecord(place) ? place : owner.folders.find(hasRecord);
   const dir = docs(root);
-  const mine = session.known ? session.recordedAt(owner.folders) : since;
-  const changed = [];
-  let how = '';
-  for (const project of projects) {
-    for (const folder of project.folders) {
-      const everything = folder === place;
-      const c = changedIn(folder, since, mine, project === owner ? Math.max(since, mine) : mine, everything);
-      if (c.files.length) how ||= c.how;
-      changed.push(...c.files.map((f) => (project === owner ? f : `${project.name}:${f}`)));
-    }
-  }
   const reasons = [];
-  // A shared record in another project may be half-written by its own session: it is this one's concern only after work on it.
-  const concerned = root === place || (owner === here && copies.length > 0) || changed.length > 0 || session.workedIn(dir);
-  const result = concerned ? check(dir, 'hook') : { code: 0 };
+  const result = check(dir, 'hook');
   if (result.code === 1) reasons.push(`the record fails its check:\n${result.problems.slice(0, 15).map((p) => '- ' + p).join('\n')}`);
   if (changed.length) {
     const open = openIterations(dir);
-    const files = `${changed.length} file(s) changed after the last record update${how} (${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', ...' : ''})`;
+    const list = `${changed.length} file(s) changed after the last record update${how} (${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', ...' : ''})`;
     reasons.push(open.length
-      ? `${files}: record the step in your iteration (in progress: ${open.join(', ')})`
-      : `${files}, and no iteration is in progress: open one (tracking.mjs new iteration "<what it delivers>"), write its Goal, then record the step`);
+      ? `${list}: record the step in your iteration (in progress: ${open.join(', ')})`
+      : `${list}, and no iteration is in progress: open one (tracking.mjs new iteration "<what it delivers>"), write its Goal, then record the step`);
     if (group && group.projects.length > 1) {
       reasons.push(`these projects are linked (${group.projects.map(projectName).join(', ')}): say in the step which of the others this change affects, or that it affects none, and check those it does. In Affects, write a path in a linked project as "- project:path"`);
     }
