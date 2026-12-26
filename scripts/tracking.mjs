@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { groupOf, projectName } from './links.mjs';
+import { groupOf, projectName, checkouts } from './links.mjs';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATES = path.join(SKILL_DIR, 'assets', 'templates');
@@ -462,8 +462,10 @@ export function check(dir, source = 'cli') {
     const m = p.match(/^([\w.-]+):(.+)$/);
     if (!m || !group) return m || exists(p) ? '' : 'does not exist (mark a deleted path "(removed)")';
     const target = group.projects.find((x) => projectName(x) === m[1].toLowerCase());
-    if (!target) return `names a project that is not linked (linked: ${group.projects.map(projectName).join(', ')})`;
-    return fs.existsSync(path.join(target, m[2])) ? '' : `does not exist in ${target} (mark a deleted path "(removed)")`;
+    // A member that is not on this machine cannot be checked; a name that fits no member is a mistake.
+    if (!target) return group.expects(m[1]) ? '' : `names a project that is not linked (linked: ${group.projects.map(projectName).join(', ')})`;
+    // The file may still be on a branch in one of the project's worktrees.
+    return checkouts(target).some((c) => fs.existsSync(path.join(c, m[2]))) ? '' : `does not exist in ${target} (mark a deleted path "(removed)")`;
   };
   const pathCheck = (where, text) => {
     for (const t of pathRefs(text)) if (exists(t.split('/')[0]) && !exists(t)) add(where, `refers to path ${t}, which does not exist`);

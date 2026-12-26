@@ -23,10 +23,17 @@ function setup() {
   fs.writeFileSync(process.env.DOCDD_LINKS, JSON.stringify({ groups: [{ name: 'shop', record: p.shop, projects: [path.join(top, 'shop*')] }] }));
   return p;
 }
+const at = (s) => new Date(Date.now() + s * 1000).toISOString();
 const later = (file, s = 5) => { const t = Date.now() / 1000 + s; fs.writeFileSync(file, 'x'); fs.utimesSync(file, t, t); };
-const transcript = (p, ...commands) => {
+// Each call is a command, or { command, from, to, cwd } with seconds from now.
+const transcript = (p, ...calls) => {
   const f = path.join(p.top, 't.jsonl');
-  fs.writeFileSync(f, commands.map((command) => JSON.stringify({ message: { content: [{ type: 'tool_use', input: { command } }] } })).join('\n'));
+  fs.writeFileSync(f, calls.map((c, i) => {
+    const { command, from, to, cwd } = typeof c === 'string' ? { command: c } : c;
+    const use = { cwd: cwd || p.shop, ...(from !== undefined && { timestamp: at(from) }), message: { content: [{ type: 'tool_use', name: 'Bash', id: `t${i}`, input: { command } }] } };
+    const result = { ...(to !== undefined && { timestamp: at(to) }), message: { content: [{ type: 'tool_result', tool_use_id: `t${i}` }] } };
+    return JSON.stringify(use) + (to !== undefined ? '\n' + JSON.stringify(result) : '');
+  }).join('\n'));
   return f;
 };
 const hook = (name, input) => {
@@ -67,19 +74,22 @@ test('stop: a sibling counts only when this session worked in it', () => {
   assert.match(JSON.parse(stop({ cwd: p.shop, transcript_path: transcript(p, 'cd ../shop-bots && make') })).reason, /shop-bots:bot\.py/);
 });
 
-test('stop: committing does not hide unrecorded work; committing recorded work is fine', () => {
+test('stop: committing does not hide unrecorded work; other commits and recorded work are fine', () => {
   const p = setup();
   later(path.join(p.shop, 'app.js'), 900);
   git(p.shop, 'add', 'app.js');
-  env = { GIT_AUTHOR_DATE: new Date(Date.now() + 9e5).toISOString() };
+  env = { GIT_AUTHOR_DATE: at(900) };
   git(p.shop, 'commit', '-q', '-m', 'unrecorded');
-  assert.match(JSON.parse(stop({ cwd: p.shop })).reason, /app\.js/);
+  const mine = transcript(p, { command: 'git add app.js && git commit -q -m x', from: 890, to: 910 });
+  assert.match(JSON.parse(stop({ cwd: p.shop, transcript_path: mine })).reason, /app\.js/);
+  const pulled = transcript(p, { command: 'git pull', from: 890, to: 910 });
+  assert.equal(stop({ cwd: p.shop, transcript_path: pulled }), '', "a pulled commit is its author's work");
 
   const q = setup();
   later(path.join(q.shop, 'app.js'), 20); // touched again by a branch switch
   git(q.shop, 'add', 'app.js');
   git(q.shop, 'commit', '-q', '-m', 'recorded a moment ago');
-  assert.equal(stop({ cwd: q.shop }), '');
+  assert.equal(stop({ cwd: q.shop, transcript_path: transcript(q, { command: 'git commit -m x', from: -5, to: 5 }) }), '');
 });
 
 test('Affects: project:path is checked in the linked project', () => {
@@ -96,6 +106,12 @@ test('Affects: project:path is checked in the linked project', () => {
   assert.deepEqual(T.check(dir).problems, []);
   write('- shop-bots:gone.py'); assert.match(T.check(dir).problems[0], /does not exist in .*shop-bots/);
   write('- nowhere:bot.py'); assert.match(T.check(dir).problems[0], /not linked/);
+  write('- shop-api:bot.py'); assert.deepEqual(T.check(dir).problems, [], 'a member that is not on this machine');
+  git(p.bots, 'commit', '-q', '--allow-empty', '-m', 'start');
+  const wt = path.join(p.top, 'work', 'w');
+  git(p.bots, 'worktree', 'add', '-q', '-b', 'w', wt);
+  fs.writeFileSync(path.join(wt, 'new.py'), 'x');
+  write('- shop-bots:new.py'); assert.deepEqual(T.check(dir).problems, [], 'still on a branch in a worktree');
 });
 
 test('news: overview at the start, later only commits by others', () => {
@@ -140,4 +156,74 @@ test('stop: worktrees count for the project they were made from', () => {
   git(p.shop, 'worktree', 'add', '-q', '-b', 'record', rec);
   later(path.join(rec, 'documentation', 'note.md'), 60);
   assert.equal(stop({ cwd: p.shop, transcript_path: transcript(p, `edit ${wt}/bot.py`, `edit ${rec}/documentation/note.md`) }), '');
+});
+
+test('stop: reading next door is not working there, nor is work done there at another time', () => {
+  const p = setup();
+  later(path.join(p.shop, 'app.js'), 100);
+  const from = (...calls) => stop({ cwd: p.bots, transcript_path: transcript(p, ...calls.map((c) => ({ cwd: p.bots, ...c }))) });
+  assert.equal(from({ command: `cat ${p.shop}/documentation/risks.md | head -5 2>/dev/null` }), '');
+  assert.equal(from({ command: 'curl https://shop.com/shop/x > page.html' }), '');
+  assert.equal(from({ command: `touch ${p.shop}/other.js`, from: 10, to: 20 }), '', 'written by someone else, later');
+  assert.match(from({ command: `touch ${p.shop}/app.js`, from: 95, to: 105 }), /app\.js/);
+});
+
+test('stop: each project is checked against the record that owns it', () => {
+  const p = setup();
+  const api = path.join(p.top, 'shop-api');
+  fs.mkdirSync(api); git(api, 'init', '-q', '-b', 'main'); T.init(path.join(api, 'documentation'));
+  later(path.join(p.bots, 'bot.py'));
+  const t = transcript(p, { command: `touch ${p.bots}/bot.py`, cwd: api });
+  const { reason } = JSON.parse(stop({ cwd: api, transcript_path: t }));
+  assert.ok(reason.includes(path.join(p.shop, 'documentation')) && !reason.includes(path.join(api, 'documentation')), reason);
+  later(path.join(p.shop, 'documentation', 'note.md'), 60);
+  assert.equal(stop({ cwd: api, transcript_path: t }), '', 'recorded in the shared record');
+});
+
+test('stop: a broken shared record is not the concern of a session that did nothing', () => {
+  const p = setup();
+  fs.rmSync(path.join(p.shop, 'documentation', 'risks.md'));
+  assert.equal(stop({ cwd: p.bots, transcript_path: transcript(p, { command: 'npm test', cwd: p.bots }) }), '');
+  assert.match(stop({ cwd: p.shop, transcript_path: transcript(p, 'ls') }), /risks\.md: missing/);
+});
+
+test("stop: a documentation/ folder that is no record is the project's own content", () => {
+  const p = setup();
+  fs.mkdirSync(path.join(p.bots, 'documentation'));
+  later(path.join(p.bots, 'documentation', 'guide.md'));
+  assert.match(stop({ cwd: p.bots, transcript_path: transcript(p, 'ls') }), /shop-bots:documentation\/guide\.md/);
+});
+
+test('stop: a new worktree does not make the record look fresh', () => {
+  const p = setup();
+  git(p.shop, 'add', '.');
+  env = { GIT_AUTHOR_DATE: at(-3600), GIT_COMMITTER_DATE: at(-3600) };
+  git(p.shop, 'commit', '-q', '-m', 'record');
+  const t = Date.now() / 1000 - 1800;
+  fs.writeFileSync(path.join(p.shop, 'app.js'), 'x'); fs.utimesSync(path.join(p.shop, 'app.js'), t, t);
+  const wt = path.join(p.top, 'work', 'fix');
+  git(p.shop, 'worktree', 'add', '-q', '-b', 'fix', wt);
+  assert.match(stop({ cwd: p.shop, transcript_path: transcript(p, `git worktree add ${wt}`) }), /app\.js/);
+});
+
+test('bare clones, submodules and folders inside one repository', () => {
+  const p = setup();
+  T.init(path.join(p.other, 'documentation'));
+  git(p.other, 'add', '.'); git(p.other, 'commit', '-q', '-m', 'start');
+  const bare = path.join(p.top, 'b.git'), wt = path.join(p.top, 'wt');
+  git(p.top, 'clone', '-q', '--bare', p.other, bare); git(bare, 'worktree', 'add', '-q', wt);
+  later(path.join(wt, 'a.js'));
+  assert.match(stop({ cwd: wt }), /1 file\(s\).*\(a\.js\)/);
+  const parent = path.join(p.top, 'parent'); fs.mkdirSync(parent); git(parent, 'init', '-q');
+  git(parent, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', p.other, 'sm');
+  later(path.join(parent, 'sm', 'a.js'));
+  assert.match(stop({ cwd: path.join(parent, 'sm') }), /\(a\.js\)/);
+
+  const mono = path.join(p.top, 'mono');
+  for (const d of ['pk1', 'pk2/src']) fs.mkdirSync(path.join(mono, d), { recursive: true });
+  git(mono, 'init', '-q'); T.init(path.join(mono, 'pk1', 'documentation'));
+  fs.writeFileSync(process.env.DOCDD_LINKS, JSON.stringify({ groups: [{ name: 'mono', record: `${mono}/pk1`, projects: [`${mono}/pk*`] }] }));
+  assert.equal(groupOf(path.join(mono, 'pk2', 'src')).here, path.join(mono, 'pk2'));
+  later(path.join(mono, 'pk2', 'src', 'b.js'));
+  assert.match(stop({ cwd: path.join(mono, 'pk2') }), /pk2:src\/b\.js/);
 });
