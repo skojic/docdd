@@ -67,13 +67,35 @@ function locate({ path: p, prefix }) {
 // other rights; a later change keeps it true. In a folder or behind a glob, only changes during the call count.
 const listed = new Map();
 const ctime = (p) => { try { return fs.lstatSync(p).ctimeMs; } catch { return 0; } };
+// Files that a pull (or a merge from origin) wrote during the call, and that are still as it left them: git's
+// work, even when the command names their folder, for example because it moved an own copy out of the way first.
+// A file in a commit made during the call stays the session's.
+const pulls = new Map();
+function pulledIn(call, folder) {
+  if (!pulls.has(folder)) {
+    const log = (git(folder, 'log', '-g', '-200', '--no-show-signature', '--date=unix', '--format=%H %gd %gs', 'HEAD') || '').split('\n').map((l) => l.match(/^(\w+) HEAD@\{(\d+)\} (.*)$/)).filter(Boolean);
+    pulls.set(folder, log.flatMap(([, to, at, what], i) => (log[i + 1] && /^(?:pull\b.*|merge origin\/.*): (?:Fast-forward|Merge made)/.test(what) ? [{ from: log[i + 1][1], to, at: at * 1000 }] : [])));
+  }
+  const files = new Set();
+  const names = (...a) => git(folder, ...a)?.split('\0').map((f) => f.trim()).filter(Boolean);
+  for (const { from, to, at } of pulls.get(folder)) {
+    if (at < call.from - 1000 || at > call.to + 1000) continue;
+    const brought = names('diff', '--name-only', '--no-renames', '--relative', '-z', from, to);
+    const changed = names('diff', '--name-only', '--no-renames', '--relative', '-z', to);
+    const made = names('log', '--no-show-signature', `--since=${new Date(Math.floor(call.from / 1000) * 1000).toISOString()}`, '--name-only', '--no-renames', '--relative', '-z', '--format=', `${from}..${to}`);
+    if (!brought || !changed || !made) continue;
+    const not = new Set([...changed, ...made]);
+    for (const f of brought) if (!not.has(f)) files.add(f);
+  }
+  return files;
+}
 function changedBy(call, w, { project, folder, file }) {
   if (call.file) return true;
   const known = (d) => !!git(d, 'log', '--all', '-1', '--format=%h', '--', file);
   if (!fs.existsSync(folder)) return !!file && !w.guess && known(project.folders[0]); // a worktree that is gone
   const from = call.from - 1000;
   const target = path.join(folder, file);
-  if (!w.prefix && fs.existsSync(target) && !fs.statSync(target).isDirectory()) return ctime(target) >= from;
+  if (!w.prefix && fs.existsSync(target) && !fs.statSync(target).isDirectory()) return ctime(target) >= from && !pulledIn(call, folder).has(file);
   if (w.guess) return false;
   if (!w.prefix && !fs.existsSync(target)) return known(folder); // deleted: work when git knew it
   if (!listed.has(folder)) {
@@ -81,7 +103,10 @@ function changedBy(call, w, { project, folder, file }) {
     if (!files) walkProject(folder, docs(folder), (f) => (files ||= []).push(path.relative(folder, f)));
     listed.set(folder, (files || []).map((f) => [f, ctime(path.join(folder, f))]));
   }
-  return listed.get(folder).some(([f, t]) => (w.prefix ? f.startsWith(file) : !file || inside(f, file)) && t >= from && t <= call.to + 2000);
+  const during = listed.get(folder).filter(([f, t]) => (w.prefix ? f.startsWith(file) : !file || inside(f, file)) && t >= from && t <= call.to + 2000);
+  if (!during.length) return false;
+  const pulled = pulledIn(call, folder);
+  return during.some(([f]) => !pulled.has(f));
 }
 // A failed command may have recorded before its later part failed: then the record changed meanwhile.
 function recordTouched(call, folder) {
