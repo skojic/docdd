@@ -3,9 +3,10 @@
 
 The build record of this project, kept with the docdd skill since {{created}}.
 
-- `state-report-<date>-<hhmm>.md`: dated snapshots. The newest is the place to start.
+- `state-report-<date>-<hhmm>.md`: dated snapshots. For the state right now, run `tracking.mjs status`.
 - `iterations/`: one file per iteration: goal, steps, state, decisions, risks, challenges, bottlenecks, proposals, evidence.
-- `decisions/`: one file per decision, with the options, the recommendation and the human's own words.
+- `fixes.md`: small fixes, one line each.
+- `decisions/`: one file per decision, with the options, the recommendation and the human's own words, or the agent's reason for a small one.
 - `challenges/`: the end-of-build challenge: claims, reasoning, evidence, questions and answers.
 - `risks.md`: the risk register.
 - `proposals.md`: proposals for improvement with ids (P00N) and a status, so none drops out of view.

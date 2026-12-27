@@ -24,7 +24,8 @@ decided_by:
 <!-- fill: which option the agent recommends and why, with evidence (file:line, docs URL, command output). -->
 
 ## Human decision
-<!-- written by: tracking.mjs decide {{id}} accepted|rejected --by "Name" --quote "their words" -->
+<!-- written by: tracking.mjs decide {{id}} accepted|rejected --by "Name" --quote "their words"
+or, for a small choice: tracking.mjs decide {{id}} --agent --reason "why" -->
 
 ## Affects
 <!-- fill when accepted: the code this decision changes, one path per line as "- path/to/file-or-folder" (mark a deleted path "(removed)"; a path in a linked project is "- project:path"), or "none: <reason>". check verifies the paths exist. Mark the non-obvious spot in the code with a comment "decision: {{id}}". -->

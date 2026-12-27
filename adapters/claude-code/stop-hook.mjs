@@ -203,10 +203,10 @@ for (const owner of new Set(projects.map((p) => p.record).filter(Boolean))) {
     const open = openIterations(dir);
     const list = `${changed.length} file(s) changed after the last record update${how} (${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', ...' : ''})`;
     reasons.push(open.length
-      ? `${list}: record the step in your iteration (in progress: ${open.join(', ')})`
-      : `${list}, and no iteration is in progress: open one (tracking.mjs new iteration "<what it delivers>"), write its Goal, then record the step`);
+      ? `${list}: record the step in your iteration (in progress: ${open.join(', ')}), or a small fix outside it with tracking.mjs fix "what · result"`
+      : `${list}, and no iteration is in progress: for a small fix, tracking.mjs fix "what · result"; for more, open one (tracking.mjs new iteration "<what it delivers>"), write its Goal, then record the step`);
     if (group && group.projects.length > 1) {
-      reasons.push(`these projects are linked (${group.projects.map(projectName).join(', ')}): say in the step which of the others this change affects, or that it affects none, and check those it does. In Affects, write a path in a linked project as "- project:path"`);
+      reasons.push(`these projects are linked (${group.projects.map(projectName).join(', ')}): say in that line which of the others this change affects, or that it affects none, and check those it does. In Affects, write a path in a linked project as "- project:path"`);
     }
   }
   if (reasons.length) requests.push(`bring the record in ${dir} up to date (${skill}/SKILL.md):\n${reasons.join('\n')}\nThen run in ${root}: node ${skill}/scripts/tracking.mjs check`);

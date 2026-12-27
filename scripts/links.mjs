@@ -84,6 +84,12 @@ export function readLinks() {
   ].filter(Boolean).join('; ') };
 }
 
+// The names of all projects in any group, without the one that `root` is a checkout of.
+export function linkedNames(root) {
+  const own = checkouts(root).map(projectName);
+  return [...new Set(readLinks().groups.flatMap((g) => [...(g.projects || []), ...(g.record ? [g.record] : [])]).flatMap(members).map(projectName))].filter((n) => !own.includes(n)).sort((a, b) => b.length - a.length);
+}
+
 // The projects linked to cwd, or null when it is in no group:
 //   projects   the main folder of every member present on this machine, of all groups cwd belongs to
 //   here       the member cwd belongs to; place: that member's folder in the checkout cwd is in

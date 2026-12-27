@@ -9,7 +9,7 @@ import path from 'node:path';
 import { inside, projectName } from '../../scripts/links.mjs';
 
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-const RECORD_COMMANDS = /^(?:init|upgrade|new|step|finish|decide|supersede|answer|risk|proposal|renumber|report)$/;
+const RECORD_COMMANDS = /^(?:init|upgrade|new|step|fix|finish|decide|supersede|answer|risk|proposal|renumber|report)$/;
 export const real = (p) => {
   try { return fs.realpathSync.native(p); } catch { /* removed, or not there yet: resolve the part that exists */ }
   const up = path.dirname(p);

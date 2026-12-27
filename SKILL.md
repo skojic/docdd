@@ -4,14 +4,14 @@ description: Documentation-driven development. Keeps a project's build record in
 license: MIT. Copyright (c) 2026 Srdjan Kojic. See LICENSE.
 compatibility: Needs Node 18+ to run scripts/tracking.mjs. Works in any agent that can read files and run shell commands. Works with or without git.
 metadata:
-  version: "0.5.1"
+  version: "0.6.0"
   author: "Srdjan Kojic"
   credit: "Made with love by Srdjan Kojic via nonisoft (https://noni-soft.com), free for everybody to use."
 ---
 
 # docdd: documentation-driven development
 
-You keep the **record** of the build: every iteration, step, decision, risk, challenge, bottleneck and proposal, written while the work happens and linked to the code it changed, so any session, agent or person can pick the project up from the files alone. The record has two authors: you write the prose; `scripts/tracking.mjs` writes ids, timestamps, the human's decisions and the compiled parts of the state report, and decides pass or fail.
+You keep the **record** of the build: every iteration, step, small fix, decision, risk, challenge, bottleneck and proposal, written while the work happens and linked to the code it changed, so any session, agent or person can pick the project up from the files alone. The record has two authors: you write the prose; `scripts/tracking.mjs` writes ids, timestamps, the human's decisions and the compiled parts of the state report, and decides pass or fail.
 
 `T` below means `node <this skill's folder>/scripts/tracking.mjs`, run from the project root. It works on `./documentation` (`--dir` to change). Run `T` with no arguments for the full command list.
 
@@ -20,17 +20,19 @@ You keep the **record** of the build: every iteration, step, decision, risk, cha
 ## Rules that hold in every mode
 
 - **Timestamps come from `T now`** or from the commands that write them. Never type a date or time yourself.
-- **Decisions belong to the human.** You write a decision as a **proposal** with real options; it becomes accepted or rejected only through `T decide`, with the human's own words passed to `--quote`. Paraphrase is not a quote. If the human has not answered, the decision stays proposed and the work that depends on it waits or proceeds on the stated assumption, written in the iteration.
+- **Match the record to the work.** A small fix is one command: `T fix "what was wrong and changed · result"`. Open an iteration for a feature, for work of several steps, or when a decision, a risk or an open end comes with it. When unsure whether it stays small, start with an iteration.
+- **Decisions belong to the human,** except the small ones in mode 3. You write a decision as a **proposal** with real options; it becomes accepted or rejected only through `T decide`, with the human's own words passed to `--quote`. Paraphrase is not a quote. If the human has not answered, the decision stays proposed and the work that depends on it waits or proceeds on the stated assumption, written in the iteration.
 - **Say when a decision is recorded after the fact.** If the human decided (or acted) before the decision was written down, record it with `T decide ... --after` and quote the words that show it. Never stage a proposal and its answer in the same minute as if it had been asked live.
 - **Evidence over assertion.** "Works", "passes", "fixed" in the record point at the command and the line of output that show it. What you did not run, you mark as not run. Write project paths in backticks (`src/pay.ts:40`); `check` verifies they exist.
 - **`T check` decides when a mode is done.** Exit 0 is done. Exit 1 lists the problems: fix each one and run it again. Exit 2 means there is no record here (or the folder is not one): run `init`, or `upgrade` for a v0.1 record.
 - **Write the record as you go,** in the same turn as the work: one `T step` per finished step, not a batch at the end. A step recorded later from memory is a reconstruction: write it as `- reconstructed · what was done · result`, never with a guessed time. The state report shows the share of reconstructed steps.
+- **Nothing secret or private.** No passwords, keys or tokens, and no customer or personal data, in any record; quote the human without such parts and write `[...]` there. In a public repository also no names or details of other projects, home folders, e-mail or network addresses. `T check` names new lines that look like it, in brackets; it knows only some patterns, so read what you write.
 - **Keep facts in one place.** A risk lives in `risks.md`, a proposal in `proposals.md`, a decision in its file; iterations refer to them by id (R003, P002, D002). Cite another project's record as `project:D003`.
 
 ## Linking the record to the code
 
 The record does not describe code (the code does that); it says **why** code is the way it is and **where** a decision landed.
-- **Affects.** An accepted decision lists the paths it changes under `## Affects` (`- path`; a deleted path is marked `(removed)`; or `none: <reason>`). `check` fails on a path that does not exist.
+- **Affects.** An accepted decision lists the paths it changes under `## Affects` (`- path`; a deleted path is marked `(removed)`; or `none: <reason>`). `check` fails on a path that does not exist, in current decisions and open iterations; finished iterations and superseded decisions are history, and may name files that are gone.
 - **Markers.** At the non-obvious spot in the code, write a comment `decision: D00N` (any language's comment syntax). `check` scans the project (skipping hidden, dependency and build folders) and fails on a marker naming a decision that does not exist. Text inside string literals counts too; build such strings in pieces.
 - **Code map.** `documentation/code-map.md` (optional, drafted by `T new codemap`; `check` refuses rows inside build or dependency folders such as `dist/`): one row per module or top-level folder with its purpose in one line, the decisions that shaped it, where it is tested, and the last iteration that changed it. Keep it short; update the row when an iteration changes the module. `check` fails on missing paths, empty purposes and unknown ids. Without git, the Stop hook uses its paths to spot unrecorded changes.
 
@@ -45,11 +47,10 @@ Projects that affect each other form a group in `~/.claude/linked-projects.json`
 ## Modes
 
 ### 0. Resume (start of every session in a project with a record)
-1. Run `T status` and read the newest `state-report-*.md`, the in-progress iteration, and the existing documents the baseline names (handover notes, changelog, specs).
+1. Run `T status`: it shows the record as it is now (last finished work, open iterations, latest decisions, open risks and proposals). Read the in-progress iteration, and the files behind the ids that touch your task. The newest `state-report-*.md` is a dated snapshot; read it for the wider picture, and the documents the baseline names when the task needs them.
    An in-progress iteration you did not open in this session may be another session's or agent's work happening right now. Do not write steps into it or finish it. Ask the human whether it is abandoned; if it is live, open your own with `--parallel` (mode 2).
 2. If `status` says `schema: 1`, tell the human the record can be upgraded (mode 6) and do it when they agree.
-3. If `status` says the newest report is older than the latest record change, say so; write a new report at the end of the session.
-4. Tell the human, in two or three lines, where the build stands and what waits on them (proposed decisions, unanswered challenge points, open proposals).
+3. Tell the human, in two or three lines, where the build stands and what waits on them (proposed decisions, unanswered challenge points, open proposals).
 
 Done when the human has that summary before any new work starts.
 
@@ -58,28 +59,31 @@ Done when the human has that summary before any new work starts.
 2. Run `T new iteration "Baseline"` and fill it from what exists: read the README, the agent instructions (AGENTS.md, CLAUDE.md or similar), existing specs and decision lists, and `git log` if there is one. Point to existing documents by path rather than copying them. Steps: "none: baseline of an existing project" if nothing was built in this iteration.
 3. Run `T new codemap` and fill Purpose for each row. The draft has one row per source module, one per folder that holds at most one module or none (assets, test subfolders), and never lists build or dependency folders; `--top` drafts one row per top-level entry instead. Drop rows that do not matter, merge modules that belong together, and add the non-code files that matter (config, operator instructions).
 4. For each existing document that records state or decisions (handover notes, changelog, decision lists), propose one decision (mode 3) on its role from now on: kept with a stated role that does not overlap the record (for example "CHANGELOG: what shipped in each version"), frozen as history, or reduced to a pointer to `documentation/`.
-5. Add one line to the project's agent instructions (`AGENTS.md`; create it if the project has none), where sessions read first: "Build record: `documentation/` (newest `state-report-*.md` first), kept with the docdd skill; every session reads it first and records its work there; it takes priority over any other way of recording decisions."
+5. Add one line to the project's agent instructions (`AGENTS.md`; create it if the project has none), where sessions read first: "Build record: `documentation/`, kept with the docdd skill; every session starts with its `status` command and records its work there; it takes priority over any other way of recording decisions."
 6. Run `T finish I001`, then `T check`.
 
 Done when `T check` passes, the agent instructions point to `documentation/`, the baseline names every existing source of decisions and specs, and each of those has a proposed or decided role.
 
 ### 2. Record (every iteration and every finished step)
+For a small fix, `T fix` and `T check` are all. The rest is for iterations.
 1. At the start of a piece of work: `T new iteration "<what it delivers>"`, then write its Goal. `T new` refuses while another iteration is in progress: finish that one first (or abandon it, written in its Current state). If it is another session's live work, `T new iteration "<title>" --parallel`: the new iteration records `parallel_with: <their id>`, `check` accepts both, and each session writes only into its own iteration. While another session works in the same record, re-read a shared file (risks, proposals, code map, handover notes) right before editing it.
 2. After each finished step: `T step I00N "what was done · result"` (it adds the line with the real time), and update Current state.
 3. As they appear: new risks with `T risk add "<risk>" --owner <who> --likelihood <l> --impact <i>`; changed risks with `T risk set`; proposals that should outlive the iteration with `T proposal add "<proposal>" --from I00N` (close them with `T proposal set`); choices with mode 3; challenges and bottlenecks into their sections.
 4. When the iteration changed a module, update its row in `code-map.md` (if the project has one).
-5. When the iteration's goal is met (or abandoned, which you write down in Current state): fill every section, writing `none: <reason>` where nothing applies, then `T finish I00N` (it refuses while a section is empty) and `T check`.
+5. When the iteration's goal is met (or abandoned, which you write down in Current state): fill every section, writing `none: <reason>` where nothing applies, then `T finish I00N` (it refuses while a section is empty or a path in Steps or Evidence does not exist) and `T check`.
 6. If `T check` reports a duplicate id after a merge (two branches took the same one): keep both items, then `T renumber <file name>`, or `T renumber R00N|P00N` for a table row (the lower of the two moves). In `risks.md` and `proposals.md` only the first table is read: `T check` names rows outside it, which a merge may leave. Renumber the item that is newer and less cited, and change the mentions it lists that mean the renumbered one. `T new` looks at the other worktrees and branches, so this happens only with branches that were not fetched.
 
 Done when `T check` passes with the iteration marked done.
 
 ### 3. Decide (any choice between approaches that a person could reasonably make differently)
+**Who decides.** You may decide alone when the choice is easy to undo and stays inside one project: `T decide D00N --agent --reason "<why it is small, why this option>"`. The human always decides: going live, spending money, deleting data, privacy and security, anything users see, anything another project relies on, and replacing a decision of theirs. When in doubt, ask. A choice nobody would ask about later needs no decision at all. The report lists what you decided; the human overrules it with their words through `T decide`, or by a new decision.
+
 1. `T new decision "<the choice>"`. Write the Question, at least two real options (each with why it would be better and what could go wrong), and your Recommendation with its evidence. Check facts about libraries, versions and APIs against the installed version or official docs, and cite them.
 2. Put the question to the human: the options in one line each and your recommendation.
 3. When they answer: `T decide D00N accepted|rejected --by "<their name>" --quote "<their exact words>"` (add `--after` if the decision was made before it was written down). If they choose another option, record their words on the decision and adjust the options to match. A decided decision keeps its words: `T decide` refuses it. If they replace it: new decision, decided, then `T supersede <old> <new>`.
 4. Write Affects (the paths it changes, or `none: <reason>`) and Consequences, add `decision: D00N` markers where the code would otherwise puzzle a reader, add the id to the current iteration's Decisions section, run `T check`.
 
-Done when the decision is either proposed and asked, or decided with the human's words and its Affects, and `T check` passes.
+Done when the decision is proposed and asked, decided with the human's words, or decided by you with a reason, with its Affects, and `T check` passes.
 
 ### 4. Challenge (when a build, feature or release is finished)
 You are now the build's sharpest reviewer: argue against what was made, honestly, with evidence.
@@ -91,8 +95,8 @@ You are now the build's sharpest reviewer: argue against what was made, honestly
 
 Done when every point has evidence and a recommendation, every answered point carries the human's words, and `T check` passes. Unanswered points stay open and appear in the state report.
 
-### 5. State report (after a challenge, at the end of a session, or when asked)
-1. `T report --from <your iteration>`. It writes `documentation/state-report-<date>-<hhmm>.md` with the decisions, open risks, open proposals, unanswered points, iterations and record health compiled from the files; Current state, Bottlenecks and Proposals come from the `--from` iteration (without `--from`: the latest finished one). Other open iterations and those that ran alongside yours are listed in their own sections, so another session's work is never reported as yours.
+### 5. State report (after a challenge or a release, or when asked)
+1. `T report --from <your iteration>`. It writes `documentation/state-report-<date>-<hhmm>.md` with the decisions, open risks, open proposals, unanswered points, iterations and record health compiled from the files; It lists everything open, and only the latest ten decisions, iterations and small fixes; it says how many older ones it leaves out and where they are. Current state, Bottlenecks and Proposals come from the `--from` iteration (without `--from`: the latest finished one). Other open iterations and those that ran alongside yours are listed in their own sections, so another session's work is never reported as yours.
 2. Fill the two `<!-- fill -->` sections, Summary and Next steps, using only facts that appear in the report. Describe iterations in "Other iterations in progress" and "Ran alongside" as what they are (for example another session's work), not as yours. Each next step names the id it comes from.
 3. `T check`, and give the human the report's path and its Summary.
 
