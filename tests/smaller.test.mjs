@@ -13,6 +13,9 @@ process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json');
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'tracking.mjs');
 const fresh = () => { const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'docdd-small-'))); const dir = path.join(root, 'documentation'); T.init(dir); return { root, dir }; };
 const read = (f) => fs.readFileSync(f, 'utf8');
+const fixFiles = (dir) => fs.readdirSync(path.join(dir, 'fixes')).sort().map((f) => path.join(dir, 'fixes', f));
+const tick = () => { const t = Date.now(); while (Date.now() - t < 3); }; // so that names sort as written
+const written = (f) => fs.writeFileSync(f, read(f).replace(/^<!-- fill[\s\S]*?-->/gm, 'written'));
 const cli = (cwd, ...a) => spawnSync('node', [SCRIPT, ...a], { cwd, encoding: 'utf8' });
 const put = (f, sections) => fs.writeFileSync(f, Object.entries(sections).reduce((t, [n, c]) => t.replace(new RegExp(`(^## ${n}\\n)[\\s\\S]*?(?=^## |(?![\\s\\S]))`, 'm'), (_, h) => `${h}${c}\n\n`), read(f)));
 const NONE = Object.fromEntries(['Goal', 'Steps', 'Current state', 'Decisions', 'Risks', 'Challenges', 'Bottlenecks', 'Proposals for improvement', 'Evidence'].map((s) => [s, 'none: nothing']));
@@ -35,7 +38,7 @@ test('a long record gives a short report that says what it leaves out; open item
   for (let i = 1; i <= 12; i++) assert.match(text, new RegExp(`\\| R${String(i).padStart(3, '0')} \\|`));
   assert.match(text, /29 older not listed: `decisions\/`/);
   assert.match(text, /30 older not listed: `iterations\/`/);
-  assert.match(text, /30 older not listed: `fixes\.md`/);
+  assert.match(text, /30 older not listed: `fixes\/`/);
   assert.match(text, /\| D040 \|/); assert.doesNotMatch(text, /\| D030 \|/);
 });
 
@@ -55,18 +58,18 @@ test('a small fix is one command; it is checked, and two branches both keep thei
   const { root, dir } = fresh();
   git(root, 'init', '-q', '-b', 'main');
   assert.equal(cli(root, 'fix', 'wrong label $1\non the page · fixed').status, 0);
-  assert.match(read(path.join(dir, 'fixes.md')), /\n- \d{4}-\S+ · wrong label \$1 on the page · fixed\n$/);
+  assert.match(read(fixFiles(dir)[0]), /^- \d{4}-\S+ · wrong label \$1 on the page · fixed\n$/);
   assert.equal(cli(root, 'fix', ' ').status, 2);
   assert.deepEqual(T.check(dir).problems, []);
   const commit = () => { git(root, 'add', '-A'); git(root, 'commit', '-qm', 'x'); };
   commit(); git(root, 'checkout', '-qb', 'b'); T.fix(dir, 'on b · ok'); commit();
   git(root, 'checkout', '-q', 'main'); T.fix(dir, 'on main · ok'); commit();
   git(root, 'merge', '-q', '--no-edit', 'b');
-  assert.match(read(path.join(dir, 'fixes.md')), /on main · ok[\s\S]*on b · ok|on b · ok[\s\S]*on main · ok/);
+  assert.match(fixFiles(dir).map(read).join(''), /on main · ok[\s\S]*on b · ok|on b · ok[\s\S]*on main · ok/);
   assert.deepEqual(T.check(dir).problems, []);
-  fs.appendFileSync(path.join(dir, 'fixes.md'), '- yesterday · by hand, see D009\n');
+  fs.writeFileSync(path.join(dir, 'fixes', 'x.md'), '- yesterday · by hand, see D009\n');
   const p = T.check(dir).problems.join('\n');
-  assert.match(p, /fixes\.md: fix ".*" has no full timestamp \(use: tracking\.mjs fix\)/); assert.match(p, /fixes\.md: refers to D009/);
+  assert.match(p, /fixes\/x\.md: fix ".*" has no full timestamp \(use: tracking\.mjs fix\)/); assert.match(p, /fixes\/x\.md: refers to D009/);
 });
 
 test('a fix counts as recording for the Stop hook', () => {
@@ -94,7 +97,7 @@ test('the agent decides with a reason; the report shows it once; the human can o
   assert.deepEqual([m.decisions_by_agent, m.decisions_under_60s, m.median_hours_proposed_to_decided], [1, 0, null]);
   const report = T.report(dir);
   const shown = read(report); fs.rmSync(report); // unfilled
-  assert.match(shown, /## Decided by the agent, not shown in an earlier report\n- D001 · Name of the helper: costs \$1, easy to undo/);
+  assert.match(shown, /## Decided by the agent, not shown in an earlier report\n- D001 · Name of the helper · \S+: costs \$1, easy to undo/);
   T.decide(dir, 'D001', 'rejected', 'Owner', 'no, the other one');
   const text = read(f);
   assert.match(text, /status: rejected/); assert.match(text, /decided_by: Owner/);
@@ -141,15 +144,15 @@ test('privacy: new lines of a public record are named, old ones and private repo
     git(p.shop, 'remote', 'add', 'origin', origin); git(p.shop, 'push', '-q', 'origin', 'main'); 
     process.env.DOCDD_VISIBILITY = 'public';
     assert.deepEqual(T.privacy(dir), []);
-    T.fix(dir, 'in /Users/ana/y for ana@shop.no at 10.0.0.7 · ok'); T.fix(dir, 'like shop-bots · ok'); T.fix(dir, 'the shop itself, run by user@example.com · ok');
+    T.fix(dir, 'in /Users/ana/y for ana@shop.no at 10.0.0.7 · ok'); tick(); T.fix(dir, 'like shop-bots · ok'); T.fix(dir, 'the shop itself, run by user@example.com · ok');
     let found = T.privacy(dir);
     assert.equal(found.length, 2, found.join('\n'));
-    assert.match(found[0], /^documentation\/fixes\.md:\d+ holds a home folder and an e-mail address and an address in a private network; this repository is public/);
+    assert.match(found[0], /^documentation\/fixes\/\S+\.md:1 holds a home folder and an e-mail address and an address in a private network; this repository is public/);
     assert.match(found[1], /the name of another project, shop-bots/);
     git(p.shop, 'add', '-A'); git(p.shop, 'commit', '-qm', 'new');
     assert.equal(T.privacy(dir).length, 2, 'committed, not pushed');
     const r = cli(p.shop, 'check');
-    assert.equal(r.status, 0, 'a warning, not a failure'); assert.match(r.stdout, /PASS\n\(documentation\/fixes\.md/);
+    assert.equal(r.status, 0, 'a warning, not a failure'); assert.match(r.stdout, /PASS\n\(documentation\/fixes\//);
     process.env.DOCDD_VISIBILITY = 'private';
     assert.deepEqual(T.privacy(dir), []);
     T.create(dir, 'decision', `key ${'ghp'}_${'a1B2'.repeat(9)}`);
@@ -179,12 +182,12 @@ test('comment marks in fixes and steps hide nothing; renumber looks into the fix
   const { dir } = fresh();
   const lines = ['left an open <!-- in the page · fixed', 'second, see D001 · ok', 'removed a stray --> · ok'];
   T.create(dir, 'iteration', 'One');
-  for (const l of lines) { T.fix(dir, l); T.step(dir, 'I001', l); }
+  for (const l of lines) { tick(); T.fix(dir, l); T.step(dir, 'I001', l); }
   const m = T.metrics(dir);
   assert.deepEqual([m.small_fixes, m.steps_recorded_live], [3, 3]);
   assert.match(T.status(dir), /small fixes: 3, the latest: .*removed a stray --> · ok/);
   const f = decision(dir, 'Mine'); fs.writeFileSync(f.replace('mine', 'theirs'), read(f));
-  assert.ok(T.renumber(dir, 'D001-theirs.md').mentions.some((x) => x.startsWith('fixes.md:')));
+  assert.ok(T.renumber(dir, 'D001-theirs.md').mentions.some((x) => x.startsWith('fixes/')));
 });
 
 test('privacy: what a commit still holds is named after it was edited out; an unknown visibility is said', () => {
@@ -195,16 +198,16 @@ test('privacy: what a commit still holds is named after it was edited out; an un
     commit('base'); git(p.top, 'init', '-q', '--bare', 'o.git'); git(p.shop, 'remote', 'add', 'origin', path.join(p.top, 'o.git')); git(p.shop, 'push', '-q', 'origin', 'main');
     const key = `${'ghp'}_${'a1B2'.repeat(9)}`;
     T.fix(dir, `key ${key} and /Users/ana/x · ok`); commit('oops');
-    const f = path.join(dir, 'fixes.md'); fs.writeFileSync(f, read(f).replace(key, '[...]').replace('/Users/ana/x', '~')); commit('out');
+    const f = fixFiles(dir)[0]; fs.writeFileSync(f, read(f).replace(key, '[...]').replace('/Users/ana/x', '~')); commit('out');
     process.env.DOCDD_VISIBILITY = 'public';
     let found = T.privacy(dir).join('\n');
-    assert.match(found, /fixes\.md:\d+ in commit \w+, changed since, holds what looks like a password or key; rewrite that commit/);
+    assert.match(found, /fixes\/\S+:1 in commit \w+, changed since, holds what looks like a password or key; rewrite that commit/);
     assert.match(found, /in commit \w+, changed since, holds a home folder; this repository is public; rewrite/);
     process.env.DOCDD_VISIBILITY = 'unknown';
     T.fix(dir, '++ as in Shop market · ok');
     found = T.privacy(dir).join('\n');
     assert.match(found, /the name of another project, shop-market; whether this repository is public could not be found out/);
-    git(p.shop, 'push', '-q', 'origin', 'main'); fs.rmSync(f);
+    commit('all'); git(p.shop, 'push', '-q', 'origin', 'main');
     assert.deepEqual(T.privacy(dir), [], 'pushed: nothing new');
   } finally { delete process.env.DOCDD_VISIBILITY; process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json'); }
 });
@@ -232,4 +235,107 @@ test('privacy: the repository pushed to is the one asked about, by any address; 
   assert.equal(says('https://gitlab.com/me/pub.git'), 'unknown');
   assert.equal(says('/some/folder.git'), 'silent');
   assert.doesNotMatch(read(asked), /other/);
+});
+
+test('a fix corrected on one branch stays corrected after a merge, and the latest is the latest by time', () => {
+  const { root, dir } = fresh();
+  const commit = () => { git(root, 'add', '-A'); git(root, 'commit', '-qm', 'x'); };
+  git(root, 'init', '-q', '-b', 'main'); T.fix(dir, 'in /Users/ana/x · ok'); commit();
+  const [f] = fixFiles(dir);
+  assert.doesNotMatch(path.basename(f), /ana/, 'the name repeats nothing of the text');
+  git(root, 'checkout', '-qb', 'b'); fs.writeFileSync(f, read(f).replace('/Users/ana/x', '[...]').replace(/^- \S+/, '- 2020-01-01T10:00:00+01:00')); commit();
+  git(root, 'checkout', '-q', 'main'); tick(); T.fix(dir, 'newest · ok'); commit();
+  git(root, 'merge', '-q', '--no-edit', 'b');
+  assert.doesNotMatch(fixFiles(dir).map(read).join(''), /ana/);
+  assert.match(T.status(dir), /small fixes: 2, the latest: .*newest/);
+});
+
+test('when the human rejects what the agent decided, the decision it had replaced is in force again', () => {
+  const { dir } = fresh();
+  const f = decision(dir, 'Old'); T.decideByAgent(dir, 'D001', 'small');
+  decision(dir, 'New'); T.decideByAgent(dir, 'D002', 'small'); T.supersede(dir, 'D001', 'D002');
+  T.decide(dir, 'D002', 'rejected', 'Owner', 'no');
+  assert.match(read(f), /^status: accepted$/m); assert.match(read(f), /^superseded_by:\s*$/m);
+  decision(dir, 'Third'); T.decide(dir, 'D003', 'accepted', 'Owner', 'yes'); T.supersede(dir, 'D001', 'D003');
+  assert.match(read(f), /^superseded_by: D003$/m);
+  assert.deepEqual(T.check(dir).problems, []);
+});
+
+test("a human's quote is kept, also under the name of the agent", () => {
+  const { dir } = fresh();
+  const f = decision(dir, 'One'); T.decide(dir, 'D001', 'accepted', 'Owner', 'real words');
+  fs.writeFileSync(f, read(f).replace(/^decided_by: .*$/m, 'decided_by: agent'));
+  assert.deepEqual(T.check(dir).problems, []);
+  assert.throws(() => T.decide(dir, 'D001', 'accepted', 'Owner', 'other'), /already|recorded/);
+  assert.match(read(f), /> real words/); assert.equal(T.metrics(dir).decisions_by_agent, 0);
+});
+
+test('only a written report counts as shown, and an id given anew hides nothing', () => {
+  const { dir } = fresh();
+  const has = (f, title) => read(f).split('## Decided by the agent')[1].split('\n## ')[0].includes(title);
+  const f = decision(dir, 'Mine'); T.decideByAgent(dir, 'D001', 'small');
+  const old = (g, n) => { const to = path.join(dir, `state-report-2020-01-0${n}-1000.md`); fs.renameSync(g, to); return to; };
+  const a = old(T.report(dir), 1); // left unwritten
+  const b = old(T.report(dir), 2);
+  assert.ok(has(b, 'Mine')); fs.rmSync(a); written(b);
+  const g = T.report(dir); assert.ok(!has(g, 'Mine')); fs.rmSync(g);
+  const theirs = f.replace('mine', 'theirs');
+  fs.writeFileSync(theirs, read(f).replaceAll('Mine', 'Theirs')); T.renumber(dir, path.basename(f));
+  const h = T.report(dir);
+  assert.ok(has(h, 'Theirs')); assert.ok(!has(h, 'Mine'));
+});
+
+test('text copied into a report does not pass for an unwritten part', () => {
+  const { dir } = fresh();
+  T.fix(dir, 'report kept a <!-- fill --> mark · fixed');
+  const f = T.report(dir);
+  assert.ok(T.check(dir).problems.some((p) => p.includes('unfilled')));
+  written(f); assert.deepEqual(T.check(dir).problems, []);
+  assert.notEqual(T.report(dir), f);
+});
+
+test('a step may name a file that is gone by the end; evidence may when it says so', () => {
+  const { root, dir } = fresh();
+  fs.mkdirSync(path.join(root, 'src'));
+  iteration(dir, 'One', { Evidence: 'tests pass without `src/old.js` (removed)' });
+  T.step(dir, 'I001', 'deleted `src/old.js` · ok');
+  assert.deepEqual(T.check(dir).problems, []);
+  T.finishIteration(dir, 'I001');
+});
+
+test('privacy: merges, settings for diffs, other files, a record with its own repository and another remote hide nothing', () => {
+  const { root, dir } = fresh();
+  const key = `${'ghp'}_${'a1B2'.repeat(9)}`;
+  const commit = (m = 'x') => { git(root, 'add', '-A'); git(root, 'commit', '-qm', m); };
+  const found = () => T.privacy(dir).join('\n');
+  try {
+    process.env.DOCDD_VISIBILITY = 'public';
+    git(root, 'init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(root, '.gitattributes'), '*.md -diff\n'); commit();
+    for (const n of ['priv', 'pub']) { git(root, 'init', '-q', '--bare', `../${path.basename(root)}-${n}`); }
+    git(root, 'remote', 'add', 'origin', `../${path.basename(root)}-priv`); git(root, 'remote', 'add', 'public', `../${path.basename(root)}-pub`);
+    git(root, 'push', '-q', 'public', 'main');
+    T.fix(dir, 'in /Users/ana/x · ok'); commit(); git(root, 'push', '-q', 'origin', 'main');
+    assert.equal(found(), '', 'already on origin');
+    git(root, 'config', 'remote.pushDefault', 'public');
+    assert.match(found(), /home folder/, 'but not where the push goes');
+    git(root, 'push', '-q', 'public', 'main'); assert.equal(found(), '');
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'log of ana@shop.no\n');
+    assert.match(found(), /notes\.txt:1 holds an e-mail address/); fs.rmSync(path.join(dir, 'notes.txt'));
+    git(root, 'checkout', '-qb', 'b'); T.fix(dir, 'b · ok'); commit(); git(root, 'checkout', '-q', 'main'); T.fix(dir, 'm · ok'); commit();
+    git(root, 'merge', '-q', '--no-commit', '--no-ff', 'b'); tick(); T.fix(dir, `key ${key} · ok`); commit('merge');
+    const f = fixFiles(dir).find((x) => read(x).includes(key)); fs.writeFileSync(f, read(f).replace(key, '[...]')); commit();
+    assert.equal(T.privacy(dir).length, 1, found()); assert.match(found(), /in commit \w+, changed since, holds what looks like a password/);
+    const own = fresh(); git(own.dir, 'init', '-q', '-b', 'main'); T.fix(own.dir, `key ${key} · ok`);
+    assert.match(T.privacy(own.dir).join(), /documentation\/fixes\/\S+ holds what looks like a password/);
+  } finally { delete process.env.DOCDD_VISIBILITY; }
+});
+
+test('privacy: of several places a push goes to, the most open one counts', () => {
+  const { root, dir } = fresh();
+  git(root, 'init', '-q', '-b', 'main'); git(root, 'remote', 'add', 'origin', '/some/folder.git');
+  T.fix(dir, 'in /Users/ana/x · ok');
+  assert.deepEqual(T.privacy(dir), []);
+  git(root, 'remote', 'set-url', '--add', '--push', 'origin', '/some/folder.git'); git(root, 'remote', 'set-url', '--add', '--push', 'origin', 'https://gitlab.com/me/pub.git');
+  assert.match(T.privacy(dir).join(), /could not be found out/);
 });

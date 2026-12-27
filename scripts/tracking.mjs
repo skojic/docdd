@@ -241,7 +241,8 @@ export function pathRefs(text) {
   return [...new Set(out)];
 }
 // Project paths named in a text that do not exist. A first segment that is not there either is no project path.
-const missingPaths = (root, text) => pathRefs(text).filter((t) => fs.existsSync(path.join(root, t.split('/')[0])) && !fs.existsSync(path.join(root, t)));
+// `path` (removed) says so itself.
+const missingPaths = (root, text) => pathRefs((text || '').replace(/`[^`\n]+`\s*\(removed\)/g, '')).filter((t) => fs.existsSync(path.join(root, t.split('/')[0])) && !fs.existsSync(path.join(root, t)));
 function affectsPaths(section) {
   const c = stripComments(section);
   if (/^none:\s*\S/i.test(c)) return { none: true, paths: [] };
@@ -419,20 +420,24 @@ export function step(dir, id, what) {
   return line;
 }
 
-// A small fix: one line in fixes.md, no iteration. Two branches may both add lines; git then keeps both.
-const FIXES = 'fixes.md';
+// A small fix: one line, no iteration. Each has a file of its own, so that branches never touch the same one.
+const FIXES = 'fixes';
 export function fix(dir, what) {
   if (blank(what)) throw new Error('describe the fix: what was wrong and changed · result');
   if (!recordInfo(dir)) throw new Error(`${dir} is not a docdd record; run init`);
-  const file = path.join(dir, FIXES);
-  const attributes = path.join(dir, '.gitattributes');
-  if (!fs.existsSync(file)) fs.writeFileSync(file, template(FIXES));
-  if (!/^fixes\.md\s.*merge=union/m.test(readIf(attributes))) fs.writeFileSync(attributes, `${readIf(attributes).replace(/([^\n])$/, '$1\n')}fixes.md merge=union\n`);
-  const line = `- ${now()} · ${oneLine(what)}`;
-  fs.writeFileSync(file, `${fs.readFileSync(file, 'utf8').trimEnd()}\n${line}\n`);
-  return line;
+  const ts = now();
+  const line = `- ${ts} · ${oneLine(what)}`;
+  // The name holds no word of the text: what is later taken out of the line must not stay in the name.
+  const name = `${day(ts)}-${hhmm(ts)}${ts.slice(17, 19)}-${String(Date.now() % 1000).padStart(3, '0')}${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
+  fs.mkdirSync(path.join(dir, FIXES), { recursive: true });
+  for (let n = 1; ; n++) {
+    try { fs.writeFileSync(path.join(dir, FIXES, `${name}${n > 1 ? `-${n}` : ''}.md`), `${line}\n`, { flag: 'wx' }); return line; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  }
 }
-const fixLines = (dir) => readIf(path.join(dir, FIXES)).split('\n').filter((l) => l.startsWith('- '));
+const fixFiles = (dir) => { try { return fs.readdirSync(path.join(dir, FIXES)).filter((f) => f.endsWith('.md')).sort().map((f) => path.join(dir, FIXES, f)); } catch { return []; } };
+// { file, line } of every fix, the oldest first.
+const fixes = (dir) => fixFiles(dir).flatMap((file) => readIf(file).split('\n').filter((l) => l.startsWith('- ')).map((line) => ({ file: path.relative(dir, file), line })))
+  .map((x) => ({ ...x, at: Date.parse(x.line.slice(2).split(' · ')[0]) || 0 })).sort((a, b) => a.at - b.at || (a.file < b.file ? -1 : 1));
 // What a finished iteration still lacks.
 const sectionProblems = (doc) => ITERATION_SECTIONS.flatMap((s) => {
   const c = stripComments(doc.sections[s]);
@@ -445,7 +450,7 @@ export function finishIteration(dir, id) {
   if (doc.fm.status === 'done' && ISO.test(doc.fm.finished || '')) throw new Error(`${id} is already done, finished ${doc.fm.finished}`);
   const unwritten = sectionProblems(doc);
   const info = recordInfo(dir);
-  if (info && underNewRules(info, doc)) unwritten.push(...missingPaths(path.dirname(path.resolve(dir)), `${doc.sections['Steps'] || ''}\n${doc.sections['Evidence'] || ''}`).map((t) => `refers to path ${t}, which does not exist`));
+  if (info && underNewRules(info, doc)) unwritten.push(...missingPaths(path.dirname(path.resolve(dir)), doc.sections['Evidence']).map((t) => `Evidence refers to path ${t}, which does not exist (mark a deleted one: \`${t}\` (removed))`));
   if (unwritten.length) throw new Error(`${id} cannot be finished yet:\n${unwritten.map((p) => '- ' + p).join('\n')}`);
   fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'done', finished: now() }));
   return doc.file;
@@ -464,6 +469,8 @@ export function decideByAgent(dir, id, reason) {
   return doc.file;
 }
 const agentReason = (doc) => ((doc.sections['Human decision'] || '').match(/^Decided by the agent:[ \t]*(\S.*)$/m) || [])[1] || '';
+// By name and by content: a human's quote is never the agent's, whatever name stands beside it.
+const isAgents = (doc) => doc.fm.decided_by === AGENT && !!agentReason(doc) && !quoted(doc.sections['Human decision']);
 export function decide(dir, id, status, by, words, { after = false } = {}) {
   if (!['accepted', 'rejected'].includes(status)) throw new Error('status must be accepted or rejected');
   if (blank(by) || blank(words)) throw new Error('--by and --quote are required: the human and their own words');
@@ -473,7 +480,7 @@ export function decide(dir, id, status, by, words, { after = false } = {}) {
   if (!doc) throw new Error(`${id} not found`);
   // Words once recorded stay. A status set by hand, without them or without a time, is completed here.
   const said = quoted(doc.sections['Human decision']);
-  const overruled = doc.fm.decided_by === AGENT && doc.fm.status === 'accepted';
+  const overruled = isAgents(doc) && doc.fm.status === 'accepted';
   const dated = !overruled && ISO.test(doc.fm.decided || '');
   if (doc.fm.status === 'superseded' || (doc.fm.status !== 'proposed' && !overruled && said && dated && doc.fm.decided_by)) throw new Error(`${id} is already ${doc.fm.status}; its words stay. Write a new decision, then: supersede ${id} <new id>`);
   const other = said && (said !== quoted(quote(words)) || (doc.fm.decided_by && doc.fm.decided_by !== by) || (['accepted', 'rejected'].includes(doc.fm.status) && doc.fm.status !== status));
@@ -483,6 +490,10 @@ export function decide(dir, id, status, by, words, { after = false } = {}) {
   if (after) fm.recorded_after = 'true';
   let text = setFrontmatter(doc.text, fm);
   const note = after ? ' · recorded after the decision was made; the quote is the words that show it' : '';
+  // What the agent's decision had replaced is in force again.
+  if (overruled && status === 'rejected') for (const d of listKind(dir, 'decision').filter((x) => x.fm.status === 'superseded' && x.fm.superseded_by === id)) {
+    fs.writeFileSync(d.file, setFrontmatter(d.text, { status: d.fm.status_before || (d.fm.decided ? 'accepted' : 'proposed'), superseded_by: '', status_before: '' }));
+  }
   text = replaceSection(text, 'Human decision', `${quote(words)}\n\n— ${by}, ${ts}${note}${overruled ? `\n\nBefore that, on ${doc.fm.decided}, decided by the agent: ${agentReason(doc)}` : ''}`);
   fs.writeFileSync(doc.file, text);
   return doc.file;
@@ -494,16 +505,17 @@ export function supersede(dir, oldId, newId) {
   const next = findById(dir, newId);
   if (!next) throw new Error(`${newId} not found`);
   if (oldId === newId) throw new Error('a decision cannot supersede itself');
-  if (doc.fm.status === 'superseded' && findById(dir, doc.fm.superseded_by)) throw new Error(`${oldId} is already superseded by ${doc.fm.superseded_by}`);
+  const by = doc.fm.status === 'superseded' && findById(dir, doc.fm.superseded_by);
+  if (by && by.fm.status !== 'rejected') throw new Error(`${oldId} is already superseded by ${doc.fm.superseded_by}`);
   // The replacement may have been replaced since; what counts is where that ends.
   let last = next;
   for (const passed = new Set(); last.fm.status === 'superseded' && !passed.has(last.fm.id); last = findById(dir, last.fm.superseded_by) || last) {
     if (last.fm.superseded_by === oldId) throw new Error(`${oldId} replaces ${last.fm.id} already; it cannot be replaced by it too`);
     passed.add(last.fm.id);
   }
-  if (next.fm.decided_by === AGENT && doc.fm.decided_by && doc.fm.decided_by !== AGENT) throw new Error(`${oldId} is the human's decision; one made by the agent cannot replace it. Ask, then: decide ${newId} accepted --by ... --quote ...`);
+  if (isAgents(next) && doc.fm.decided_by && !isAgents(doc)) throw new Error(`${oldId} is the human's decision; one made by the agent cannot replace it. Ask, then: decide ${newId} accepted --by ... --quote ...`);
   if (last.fm.status !== 'accepted') throw new Error(`${last.fm.id} is ${last.fm.status}; only an accepted decision can replace another`);
-  fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'superseded', superseded_by: newId }));
+  fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'superseded', superseded_by: newId, status_before: doc.fm.status === 'superseded' ? doc.fm.status_before || 'accepted' : doc.fm.status }));
   return doc.file;
 }
 
@@ -611,7 +623,7 @@ export function renumber(dir, what) {
   const mentions = [];
   const mention = new RegExp(`(?<![\\w:])${old}(?!\\d)`);
   const heading = new RegExp(`^(?:id:|# ${old}(?!\\d)|### ${old}-\\d)`);
-  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md', FIXES].map((f) => path.join(dir, f))];
+  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md'].map((f) => path.join(dir, f)), ...fixFiles(dir)];
   for (const f of files) {
     const isItem = !!kind && idOf(path.basename(f)) === old || path.basename(f).startsWith(`${id}-`);
     const isRegister = !kind && path.basename(f) === REGISTERS[old[0]].file;
@@ -671,35 +683,41 @@ const PRIVATE = [
   [/[\w.+-]+@(?!example\.|users\.noreply\.)[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b/i, 'an e-mail address'],
   [/\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b/, 'an address in a private network'],
 ];
-// The repository a push from here goes to: { repo: 'owner/name' } on GitHub, { repo: '' } elsewhere, or null when
-// there is none or it is a folder on this machine.
-function pushTarget(root) {
-  const remotes = (git(root, 'remote') || '').split('\n').filter(Boolean);
-  const branch = git(root, 'symbolic-ref', '--quiet', 'HEAD')?.trim();
-  const push = branch && git(root, 'for-each-ref', '--format=%(push:remotename)', branch)?.trim();
-  const remote = [push, git(root, 'config', 'remote.pushDefault')?.trim(), 'origin', remotes[0]].find((x) => x && remotes.includes(x));
-  const url = remote && git(root, 'remote', 'get-url', '--push', remote)?.trim();
-  if (!url) return null;
-  const [, scheme, host, where] = url.match(/^(\w[\w+.-]*):\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/(.+)$/) || url.match(/^()(?:[^@/]+@)?([^/:]{2,}):(.+)$/) || [];
-  if (!host || scheme === 'file') return null;
-  let real = host;
-  // An alias from the ssh settings, as people with two accounts use. This reads settings; it does not connect.
-  if (!/^https?$/.test(scheme) && !host.startsWith('-')) try { real = execFileSync('ssh', ['-G', host], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).match(/^hostname (.+)$/m)?.[1] || host; } catch { /* no ssh */ }
-  const repo = where.replace(/^\/|\/$|\.git\/?$/g, '');
-  return { repo: /^(?:(?:www|ssh)\.)?github\.com$/i.test(real) && /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : '' };
+// Where a push from here goes: { remote, repos }. A repo is 'owner/name' on GitHub and '' elsewhere; a folder on this
+// machine is left out. A remote may push to several places at once.
+function pushTarget(at) {
+  const remotes = (git(at, 'remote') || '').split('\n').filter(Boolean);
+  const branch = git(at, 'symbolic-ref', '--quiet', 'HEAD')?.trim();
+  const push = branch && git(at, 'for-each-ref', '--format=%(push:remotename)', branch)?.trim();
+  const remote = [push, git(at, 'config', 'remote.pushDefault')?.trim(), 'origin', remotes[0]].find((x) => x && remotes.includes(x)) || '';
+  const urls = remote ? (git(at, 'remote', 'get-url', '--push', '--all', remote) || '').split('\n').filter(Boolean) : [];
+  return { remote, repos: [...new Set(urls.flatMap((url) => {
+    const [, scheme, host, where] = url.match(/^(\w[\w+.-]*):\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/(.+)$/) || url.match(/^()(?:[^@/]+@)?([^/:]{2,}):(.+)$/) || [];
+    if (!host || scheme === 'file') return [];
+    let real = host;
+    // An alias from the ssh settings, as people with two accounts use. This reads settings; it does not connect.
+    if (!/^https?$/.test(scheme) && !host.startsWith('-')) try { real = execFileSync('ssh', ['-G', host], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).match(/^hostname (.+)$/m)?.[1] || host; } catch { /* no ssh */ }
+    const repo = where.replace(/^\/|\/$|\.git\/?$/g, '');
+    return [/^(?:(?:www|ssh)\.)?github\.com$/i.test(real) && /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : ''];
+  }))] };
 }
 // 'public', 'private' or 'unknown'. Asked with gh; "public" is remembered for a day, the others for ten minutes.
-function visibility(root) {
+// Of several places the most open one counts.
+function visibility(at, repos) {
   if (process.env.DOCDD_VISIBILITY) return process.env.DOCDD_VISIBILITY;
-  const target = pushTarget(root);
-  if (!target) return 'private';
-  if (!target.repo) return 'unknown';
-  const cache = path.join(path.resolve(root, git(root, 'rev-parse', '--git-common-dir')?.trim() || '.git'), 'docdd-visibility.json');
-  try { const c = JSON.parse(fs.readFileSync(cache, 'utf8')); if (c.repo === target.repo && Date.now() - c.at < (c.answer === 'public' ? 864e5 : 600e3)) return c.answer; } catch { /* not asked yet */ }
-  let answer = 'unknown'; // no gh, no network, not signed in
-  try { answer = execFileSync('gh', ['repo', 'view', `github.com/${target.repo}`, '--json', 'visibility', '-q', '.visibility'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'PUBLIC' ? 'public' : 'private'; } catch { /* unknown */ }
-  try { fs.writeFileSync(cache, JSON.stringify({ repo: target.repo, answer, at: Date.now() })); } catch { /* asked again next time */ }
-  return answer;
+  const cache = path.join(path.resolve(at, git(at, 'rev-parse', '--git-common-dir')?.trim() || '.git'), 'docdd-visibility.json');
+  let known = {};
+  try { known = JSON.parse(fs.readFileSync(cache, 'utf8')).repos || {}; } catch { /* not asked yet */ }
+  const answers = repos.map((repo) => {
+    if (!repo) return 'unknown';
+    if (Date.now() - known[repo]?.at < (known[repo]?.answer === 'public' ? 864e5 : 600e3)) return known[repo].answer;
+    let answer = 'unknown'; // no gh, no network, not signed in
+    try { answer = execFileSync('gh', ['repo', 'view', `github.com/${repo}`, '--json', 'visibility', '-q', '.visibility'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'PUBLIC' ? 'public' : 'private'; } catch { /* unknown */ }
+    known[repo] = { answer, at: Date.now() };
+    try { fs.writeFileSync(cache, JSON.stringify({ repos: known })); } catch { /* asked again next time */ }
+    return answer;
+  });
+  return ['public', 'unknown'].find((x) => answers.includes(x)) || 'private';
 }
 // The added lines in git's patch text: { file, line, text, commit }. Counts lines, so that text cannot pass for a header.
 function addedLines(patch) {
@@ -714,29 +732,36 @@ function addedLines(patch) {
   }
   return out;
 }
-// Lines of the record that are not on the main branch of the remote yet: as they are now, and those that a commit
-// still holds although they were changed since.
-function newLines(root, dir) {
-  const rel = path.relative(root, path.resolve(dir));
-  const main = ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master'].find((x) => git(root, 'rev-parse', '--verify', '--quiet', x));
-  const base = main && git(root, 'merge-base', 'HEAD', main)?.trim();
-  const patch = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-prefix', '--relative', '--unified=0'];
-  const names = (...a) => (git(root, 'ls-files', '-z', ...a, '--exclude-standard', '--', rel) || '').split('\0').filter((f) => f.endsWith('.md'));
-  const out = base ? addedLines(git(root, '-c', 'core.quotePath=false', 'diff', ...patch, base, '--', rel) || '') : [];
-  for (const f of base ? names('-o') : names('-c', '-o')) readIf(path.join(root, f)).split('\n').forEach((text, i) => out.push({ file: f, line: i + 1, text, commit: '' }));
-  const now = new Set(out.map((l) => l.text));
-  const past = git(root, 'rev-parse', '--verify', '--quiet', 'HEAD') ? git(root, '-c', 'core.quotePath=false', 'log', '--no-show-signature', '--format=commit %h', '-p', ...patch, base ? `${base}..HEAD` : 'HEAD', '--', rel) : '';
-  return { lines: [...out, ...addedLines(past || '').filter((l) => !now.has(l.text))], unread: past === null };
+// Lines of the record that the main branch of the remote does not hold: those in its files now, and those that a
+// commit still holds although they were changed since. Compared by their text, so no setting for diffs can hide one.
+function newLines(at, remote) {
+  const main = remote && ['HEAD', 'main', 'master'].map((x) => `refs/remotes/${remote}/${x}`).find((x) => git(at, 'rev-parse', '--verify', '--quiet', x));
+  const published = new Set(main ? (git(at, 'grep', '-ha', '--no-color', '--no-line-number', '--no-column', '-e', '', main, '--', '.') || '').split('\n') : []);
+  const now = [];
+  const skipped = [];
+  for (const file of new Set((git(at, 'ls-files', '-z', '-c', '-o', '--exclude-standard', '--', '.') || '').split('\0').filter(Boolean))) {
+    let data;
+    try { const f = path.join(at, file); if (!fs.lstatSync(f).isFile()) continue; if (fs.statSync(f).size > 5e6) { skipped.push(file); continue; } data = fs.readFileSync(f); } catch { continue; } // deleted
+    if (!data.subarray(0, 8000).includes(0)) data.toString('utf8').split('\n').forEach((text, i) => { if (!published.has(text)) now.push({ file, line: i + 1, text, commit: '' }); });
+  }
+  const here = new Set(now.map((l) => l.text));
+  const past = git(at, 'rev-parse', '--verify', '--quiet', 'HEAD') ? git(at, '-c', 'core.quotePath=false', 'log', '-m', '-p', '--text', '--no-show-signature', '--format=commit %h', '--no-color', '--no-ext-diff', '--no-textconv', '--no-prefix', '--relative', '--unified=0', main ? `${main}..HEAD` : 'HEAD', '--', '.') : '';
+  if (past === null) skipped.push('the commits not pushed yet');
+  const old = new Map(); // a merge shows a line once for each side
+  for (const l of addedLines(past || '')) if (!published.has(l.text) && !here.has(l.text)) old.set(`${l.file}\n${l.text}`, l);
+  return { lines: [...now, ...old.values()], skipped };
 }
 // Warnings, not failures: a pattern cannot know what is private, and may be wrong.
 export function privacy(dir) {
-  const root = path.dirname(path.resolve(dir));
-  if (git(root, 'rev-parse', '--git-dir') === null) return [];
-  const { lines, unread: noHistory } = newLines(root, dir);
-  const warn = (l, what) => `${l.file}:${l.line} ${l.commit ? `in commit ${l.commit}, changed since, ` : ''}holds ${what}`;
+  const at = path.resolve(dir); // the record may be a repository of its own
+  const root = path.dirname(at);
+  if (git(at, 'rev-parse', '--git-dir') === null) return [];
+  const { remote, repos } = pushTarget(at);
+  const { lines, skipped } = newLines(at, remote);
+  const warn = (l, what) => `${path.basename(at)}/${l.file}:${l.line} ${l.commit ? `in commit ${l.commit}, changed since, ` : ''}holds ${what}`;
   const advice = (l) => (l.commit ? 'rewrite that commit before it is pushed, or the push publishes it' : 'take it out');
   const out = lines.filter((l) => SECRET.test(l.text)).map((l) => `${warn(l, 'what looks like a password or key')}; ${advice(l)}, and replace the key if it was pushed`);
-  if (noHistory) out.push('the commits not pushed yet could not be read, so they were not searched for private details');
+  if (skipped.length) out.push(`too large to search for private details: ${skipped.join(', ')}`);
   const names = linkedNames(root).map((name) => [name, new RegExp(`(?<![\\w-])${name.replace(/[.]/g, '\\.').replace(/-+/g, '[^\\w.]+')}(?![\\w-])`, 'i')]);
   const found = lines.flatMap((l) => {
     const what = PRIVATE.filter(([p]) => p.test(l.text)).map(([, x]) => x);
@@ -744,7 +769,7 @@ export function privacy(dir) {
     if (name) what.push(`the name of another project, ${name}`);
     return what.length ? [[l, what.join(' and ')]] : [];
   });
-  const seen = found.length ? visibility(root) : 'private'; // asked only when it matters
+  const seen = found.length ? visibility(at, repos) : 'private'; // asked only when it matters
   if (seen === 'private') return out;
   const why = seen === 'public' ? 'this repository is public' : 'whether this repository is public could not be found out';
   return [...out, ...found.map(([l, what]) => `${warn(l, what)}; ${why}${l.commit ? `; ${advice(l)}` : ''}`)];
@@ -837,8 +862,7 @@ export function check(dir, source = 'cli') {
       else if (Date.parse(ts) > Date.now() + 60e3) add(where, `${kind} "${l.slice(0, 60)}" is timestamped in the future`);
     }
   };
-  stampCheck(FIXES, 'fix', fixLines(dir));
-  for (const l of fixLines(dir)) refCheck(FIXES, l);
+  for (const { file, line } of fixes(dir)) { stampCheck(file, 'fix', [line]); refCheck(file, line); }
   const undeclared = inProgress.filter((d) => !d.fm.parallel_with);
   if (undeclared.length > 1) add('iterations', `${undeclared.length} iterations in progress without a parallel_with line (${undeclared.map((d) => d.fm.id).join(', ')}); finish one, or open the second with --parallel`);
   for (const d of all.iteration.filter((x) => x.fm.parallel_with)) {
@@ -856,8 +880,8 @@ export function check(dir, source = 'cli') {
     }
     stampCheck(where, 'step', stepLines(d));
     refCheck(where, d.body);
-    // Finished work is history: code moves on. `finish` looked at its paths once.
-    if (d.fm.status === 'in-progress' && underNewRules(info, d)) pathCheck(where, `${d.sections['Steps'] || ''}\n${d.sections['Evidence'] || ''}`);
+    // Steps say what was done then, and finished work is history: code moves on. `finish` looked at the evidence once.
+    if (d.fm.status === 'in-progress' && underNewRules(info, d)) pathCheck(where, d.sections['Evidence']);
   }
   for (const d of all.decision) {
     const where = `decisions/${d.name}`;
@@ -871,7 +895,7 @@ export function check(dir, source = 'cli') {
     if (decided) {
       if (!ISO.test(d.fm.decided || '')) add(where, `${d.fm.status} without a decided timestamp (use: tracking.mjs decide)`);
       if (!d.fm.decided_by) add(where, `${d.fm.status} without decided_by`);
-      if (d.fm.decided_by === AGENT) { if (!agentReason(d)) add(where, 'decided by the agent without a reason (use: tracking.mjs decide --agent --reason)'); }
+      if (d.fm.decided_by === AGENT && !quoted(d.sections['Human decision'])) { if (!agentReason(d)) add(where, 'decided by the agent without a reason; write it after "Decided by the agent:"'); }
       else if (!/^>[ \t]*\S/m.test(d.sections['Human decision'] || '')) add(where, `${d.fm.status} without the human's words quoted under "Human decision"`);
     }
     if (d.fm.status === 'superseded' && !ids.has(d.fm.superseded_by)) add(where, `superseded_by "${d.fm.superseded_by || ''}" does not exist`);
@@ -921,7 +945,7 @@ export function check(dir, source = 'cli') {
   for (const m of findMarkers(root, dir)) if (!ids.has(m.id) && (m.id.length === 4 || past999.has('D'))) add(`${m.file}:${m.line}`, `code marker "decision: ${m.id}" names a decision that does not exist`);
   for (const f of fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f))) {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
-    if (/<!--\s*fill/.test(text)) add(f, 'has unfilled <!-- fill --> sections');
+    if (unwrittenReport(text)) add(f, 'has unfilled <!-- fill --> sections');
   }
   const result = { code: problems.length ? 1 : 0, problems, notes };
   try { fs.appendFileSync(path.join(dir, 'check-log.jsonl'), JSON.stringify({ at: now(), source, pass: !problems.length, problems }) + '\n'); } catch {}
@@ -944,7 +968,7 @@ function health(dir) {
   }
   const total = live + reconstructed;
   const after = decs.filter((d) => d.fm.recorded_after === 'true').map((d) => d.fm.id);
-  const fast = decs.filter((d) => d.fm.recorded_after !== 'true' && d.fm.decided_by !== AGENT && d.fm.proposed && d.fm.decided && Date.parse(d.fm.decided) - Date.parse(d.fm.proposed) < 60e3).map((d) => d.fm.id);
+  const fast = decs.filter((d) => d.fm.recorded_after !== 'true' && !isAgents(d) && d.fm.proposed && d.fm.decided && Date.parse(d.fm.decided) - Date.parse(d.fm.proposed) < 60e3).map((d) => d.fm.id);
   return { live, reconstructed, share: total ? Math.round((reconstructed / total) * 100) / 100 : null, shared, after, fast };
 }
 
@@ -958,6 +982,9 @@ function overlapping(its, src) {
 }
 
 const BY_AGENT = 'Decided by the agent';
+// Text copied into a report must not pass for one of its own marks.
+const inReport = (l) => l.replace(/<!--/g, '&lt;!--');
+const unwrittenReport = (text) => /^\s*<!--\s*fill/m.test(text);
 const RECENT = 10; // of decisions, iterations and fixes; the folders hold the rest
 const older = (n, where) => (n > 0 ? [`\n${n} older not listed: \`${where}\`.`] : []);
 const reportFiles = (dir) => fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f)).sort();
@@ -981,15 +1008,17 @@ export function report(dir, { from = '' } = {}) {
   const openRisks = risks.filter((r) => r.Status === 'open');
   const unanswered = chs.flatMap((d) => parsePoints(d.sections['Points']).filter((p) => !p.fields.Outcome).map((p) => ({ ...p, file: d.name })));
   const h = health(dir);
-  // A report of the same minute is replaced only while its summary is unwritten.
+  // A report of the same minute is replaced only while it is unwritten.
   let file = path.join(dir, `state-report-${day(ts)}-${hhmm(ts)}.md`);
-  if (/^## /m.test(readIf(file)) && !/<!--\s*fill/.test(readIf(file))) file = file.replace(/\.md$/, `${ts.slice(17, 19)}.md`);
-  // What the agent decided is shown until a report has shown it; dates would miss what a merge brings later.
-  const shown = new Set(reportFiles(dir).map((f) => path.join(dir, f)).filter((f) => f !== file)
-    .flatMap((f) => Object.entries(parseDoc(readIf(f)).sections).filter(([name]) => name.startsWith(BY_AGENT)).flatMap(([, text]) => [...text.matchAll(/^- (D\d{3,}) ·/gm)].map((m) => m[1]))));
-  const byAgent = decs.filter((d) => d.fm.decided_by === AGENT && d.fm.status === 'accepted' && !shown.has(d.fm.id));
+  if (fs.existsSync(file) && !unwrittenReport(readIf(file))) file = file.replace(/\.md$/, `${ts.slice(17, 19)}.md`);
+  // What the agent decided is shown until a written report has shown it. Known by title and time: an id may be
+  // given to another decision by `renumber`, and a merge brings decisions older than the last report.
+  const shown = reportFiles(dir).map((f) => readIf(path.join(dir, f))).filter((t) => !unwrittenReport(t))
+    .flatMap((t) => Object.entries(parseDoc(t).sections).filter(([name]) => name.startsWith(BY_AGENT)).map(([, text]) => text)).join('\n');
+  const mark = (d) => inReport(` · ${d.fm.title} · ${d.fm.decided}: `);
+  const byAgent = decs.filter((d) => isAgents(d) && d.fm.status === 'accepted' && !shown.includes(mark(d)));
   const decided = decs.filter((d) => d.fm.status !== 'proposed').sort((a, b) => (Date.parse(a.fm.decided) || 0) - (Date.parse(b.fm.decided) || 0));
-  const fixes = fixLines(dir);
+  const small = fixes(dir).map((x) => x.line);
   const notRead = (letter) => unread(dir, letter).map(({ file, what }) => `\n- Not read, so not listed here: ${file}, ${what}`).join('');
   const out = [
     '---',
@@ -1020,7 +1049,7 @@ export function report(dir, { from = '' } = {}) {
     awaiting.length ? awaiting.map((d) => `- ${d.fm.id} · ${d.fm.title} (proposed ${d.fm.proposed})`).join('\n') : 'Nothing.',
     '',
     `## ${BY_AGENT}, not shown in an earlier report`,
-    byAgent.length ? byAgent.map((d) => `- ${d.fm.id} · ${d.fm.title}: ${agentReason(d)}`).join('\n') : 'Nothing.',
+    byAgent.length ? byAgent.map((d) => `- ${d.fm.id}${mark(d)}${agentReason(d)}`).join('\n') : 'Nothing.',
     '',
     '## Unanswered challenge points',
     unanswered.length ? unanswered.map((p) => `- ${p.id} · ${p.claim}\n  - Question: ${p.fields.Question || '—'}`).join('\n') : 'Nothing.',
@@ -1052,13 +1081,13 @@ export function report(dir, { from = '' } = {}) {
     ...older(its.length - RECENT, 'iterations/'),
     '',
     '## Recent small fixes',
-    fixes.length ? fixes.slice(-RECENT).join('\n') : 'None.',
-    ...older(fixes.length - RECENT, FIXES),
+    small.length ? small.slice(-RECENT).join('\n') : 'None.',
+    ...older(small.length - RECENT, `${FIXES}/`),
     '',
     '## Next steps',
     '<!-- fill: the next 1–5 steps, each tied to an iteration, decision, risk, proposal or challenge id above. -->',
     '',
-  ].join('\n');
+  ].map((l) => (l.startsWith('<!-- fill') ? l : inReport(l))).join('\n');
   fs.writeFileSync(file, out);
   return file;
 }
@@ -1096,9 +1125,9 @@ export function status(dir) {
     lines.push(`last finished: ${last.fm.id} ${last.fm.title} (${day(last.fm.finished || '—')})`, `  current state then: ${state.length > 600 ? `${state.slice(0, 600)}… (more in iterations/${last.name})` : state || 'not written'}`);
   }
   const recent = listKind(dir, 'decision').filter((d) => d.fm.status === 'accepted').sort((a, b) => (Date.parse(a.fm.decided) || 0) - (Date.parse(b.fm.decided) || 0)).slice(-5);
-  if (recent.length) lines.push(`latest decisions: ${recent.map((d) => `${d.fm.id} ${d.fm.title}${d.fm.decided_by === AGENT ? ' (by the agent)' : ''}`).join('; ')}`);
-  const fixes = fixLines(dir);
-  if (fixes.length) lines.push(`small fixes: ${fixes.length}, the latest: ${fixes.at(-1).slice(2)}`);
+  if (recent.length) lines.push(`latest decisions: ${recent.map((d) => `${d.fm.id} ${d.fm.title}${isAgents(d) ? ' (by the agent)' : ''}`).join('; ')}`);
+  const small = fixes(dir);
+  if (small.length) lines.push(`small fixes: ${small.length}, the latest: ${small.at(-1).line.slice(2)}`);
   const awaiting = listKind(dir, 'decision').filter((d) => d.fm.status === 'proposed');
   lines.push(`awaiting a human decision: ${awaiting.length ? awaiting.map((d) => `${d.fm.id} ${d.fm.title}`).join('; ') : 'none'}`);
   const unanswered = listKind(dir, 'challenge').flatMap((d) => parsePoints(d.sections['Points']).filter((p) => !p.fields.Outcome).map((p) => p.id));
@@ -1119,7 +1148,7 @@ export function metrics(dir) {
   const proposals = parseProposals(readIf(path.join(dir, 'proposals.md')));
   const count = (arr, f) => arr.reduce((m, x) => ((m[f(x)] = (m[f(x)] || 0) + 1), m), {});
   const hours = (a, b) => (Date.parse(b) - Date.parse(a)) / 36e5;
-  const decided = decs.filter((d) => d.fm.decided && d.fm.proposed && d.fm.decided_by !== AGENT).map((d) => hours(d.fm.proposed, d.fm.decided));
+  const decided = decs.filter((d) => d.fm.decided && d.fm.proposed && !isAgents(d)).map((d) => hours(d.fm.proposed, d.fm.decided));
   const points = chs.flatMap((d) => parsePoints(d.sections['Points']));
   const log = readIf(path.join(dir, 'check-log.jsonl')).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const hookRuns = log.filter((l) => l.source === 'hook');
@@ -1131,7 +1160,7 @@ export function metrics(dir) {
     iterations: count(its, (d) => d.fm.status),
     decisions: count(decs, (d) => d.fm.status),
     median_hours_proposed_to_decided: median(decided),
-    decisions_by_agent: decs.filter((d) => d.fm.decided_by === AGENT).length,
+    decisions_by_agent: decs.filter(isAgents).length,
     decisions_recorded_after: h.after.length,
     decisions_under_60s: h.fast.length,
     challenge_points: points.length,
@@ -1139,7 +1168,7 @@ export function metrics(dir) {
     risks: count(risks, (r) => r.Status),
     proposals: count(proposals, (p) => p.Status),
     register_lines_not_read: unread(dir, 'R').length + unread(dir, 'P').length,
-    small_fixes: fixLines(dir).length,
+    small_fixes: fixes(dir).length,
     check_runs: log.length,
     check_runs_failed: log.filter((l) => !l.pass).length,
     problems_caught: log.reduce((n, l) => n + l.problems.length, 0),
@@ -1184,7 +1213,7 @@ const USAGE = `usage: node tracking.mjs <command> [--dir documentation]
                                         without source files and test subfolders as one row); --top: one row
                                         per top-level entry
   step I00N "what was done · result"     append a step line with the real time
-  fix "what was wrong and changed · result"   a small fix: one line in fixes.md, no iteration needed
+  fix "what was wrong and changed · result"   a small fix: one line in fixes/, no iteration needed
   finish I00N                           mark an iteration done, with the finished timestamp
   decide D00N accepted|rejected --by "Name" --quote "their words" [--after]
                                         --after: the decision was made before it was written down
