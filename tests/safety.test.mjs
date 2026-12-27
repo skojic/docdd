@@ -265,3 +265,77 @@ test('lock: one of ten minutes is removed, also when its number is in use again'
   fs.utimesSync(lock, Date.now() / 1000 - 700, Date.now() / 1000 - 700);
   assert.equal(T.locked(dir, () => 'done', { wait: 2000 }), 'done');
 });
+
+test('lock: many processes at an abandoned lock never get in together', async () => {
+  const { root, dir } = repo();
+  const lock = path.join(root, '.git', 'docdd.lock');
+  const log = path.join(root, 'log');
+  const work = `const T = await import(${JSON.stringify(SCRIPT)}); const fs = await import('node:fs'); while (Date.now() < +process.argv[1]); T.locked(${JSON.stringify(dir)}, () => { fs.appendFileSync(${JSON.stringify(log)}, 'in '); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3); fs.appendFileSync(${JSON.stringify(log)}, 'out '); });`;
+  for (let round = 0; round < 4; round++) {
+    fs.writeFileSync(lock, String(spawnSync('node', ['-e', '']).pid));
+    const start = Date.now() + 600; // together
+    const codes = await Promise.all(Array.from({ length: 10 }, () => new Promise((done) => spawn('node', ['--input-type=module', '-e', work, String(start)]).on('close', done))));
+    assert.deepEqual([...new Set(codes)], [0]);
+  }
+  assert.equal(read(log), 'in out '.repeat(40));
+  assert.deepEqual(fs.readdirSync(path.join(root, '.git')).filter((n) => n.startsWith('docdd')), []);
+});
+
+test('what check sends to decide, finish or supersede can be repaired there; recorded words stay', () => {
+  const { dir } = fresh();
+  const d = T.create(dir, 'decision', 'By hand');
+  const byHand = (f, ...pairs) => fs.writeFileSync(f, pairs.reduce((t, [a, b]) => t.replace(a, b), read(f)));
+  byHand(d, ['status: proposed', 'status: accepted']);
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
+  assert.match(read(d), /^> yes$/m);
+  byHand(d, [/^decided: .*$/m, 'decided:']);
+  assert.throws(() => T.decide(dir, 'D001', 'accepted', 'Owner', 'other words'), /already quotes "yes"/);
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
+  assert.throws(() => T.decide(dir, 'D001', 'accepted', 'Owner', 'yes'), /already accepted/);
+  const i = T.create(dir, 'iteration', 'One');
+  fill(i); byHand(i, ['status: in-progress', 'status: done']);
+  T.finishIteration(dir, 'I001');
+  assert.match(read(i), /^finished: \d{4}-/m);
+  T.create(dir, 'decision', 'New'); T.decide(dir, 'D002', 'accepted', 'Owner', 'yes');
+  byHand(d, ['status: accepted', 'status: superseded']);
+  T.supersede(dir, 'D001', 'D002');
+  assert.match(read(d), /^superseded_by: D002$/m);
+});
+
+test('blank words, names and texts are refused, and check sees a blank quote', () => {
+  const { dir } = fresh();
+  const d = T.create(dir, 'decision', 'One');
+  for (const [by, words] of [[' ', 'yes'], ['Owner', ' \n '], ['Owner', undefined], [true, 'yes']]) assert.throws(() => T.decide(dir, 'D001', 'accepted', by, words), /required/);
+  assert.throws(() => T.answer(dir, 'C001-1', 'keep', 'Owner', ' '), /required/);
+  assert.throws(() => T.riskAdd(dir, ' '), /describe/); assert.throws(() => T.proposalAdd(dir, ' '), /describe/);
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes');
+  fs.writeFileSync(d, read(d).replace('> yes', '> '));
+  assert.ok(T.check(dir).problems.some((p) => p.includes("without the human's words")));
+});
+
+test('renumber lists a table row or heading elsewhere that cites the id', () => {
+  const { dir } = fresh();
+  const d = T.create(dir, 'decision', 'Mine');
+  fs.writeFileSync(d.replace('mine', 'theirs'), read(d));
+  const i = T.create(dir, 'iteration', 'One');
+  fs.appendFileSync(i, '\n| D001 | chose one |\n### D001-1 heading\n# D001 again\n');
+  assert.equal(T.renumber(dir, 'D001-theirs.md').mentions.length, 3);
+  T.riskAdd(dir, 'mine', { owner: 'o' }); T.riskAdd(dir, 'like R001', { owner: 'o' });
+  const f = path.join(dir, 'risks.md');
+  fs.writeFileSync(f, read(f).replace('| R002', '| R001'));
+  fs.appendFileSync(i, '| R001 | seen |\n');
+  const { mentions } = T.renumber(dir, 'R001');
+  assert.equal(mentions.length, 2, mentions.join());
+  assert.match(mentions.join(), /iterations\/.*risks\.md/);
+});
+
+test('status, report and metrics say which risks and proposals they could not read', () => {
+  const { dir } = fresh();
+  T.riskAdd(dir, 'a', { owner: 'o' }); T.riskAdd(dir, 'b', { owner: 'o' }); T.proposalAdd(dir, 'p');
+  assert.doesNotMatch(T.status(dir) + read(T.report(dir)), /not read/i);
+  const f = path.join(dir, 'risks.md');
+  fs.writeFileSync(f, read(f).replace('| R002', '\n| R002'));
+  fs.appendFileSync(path.join(dir, 'proposals.md'), '| P002 | not closed\n');
+  for (const text of [T.status(dir), read(T.report(dir))]) { assert.match(text, /not read.*R002 lies outside/i); assert.match(text, /not read.*proposals\.md.*does not end/i); }
+  assert.equal(T.metrics(dir).register_lines_not_read, 2);
+});
