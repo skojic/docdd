@@ -140,7 +140,8 @@ export function readRegister(text, letter) {
   });
   // R2025 in another table is an ordinary word until the register itself has reached R999.
   const ids = lines.slice(Math.max(from, 0), Math.max(to, 0)).map((l) => rowId(l, letter)).filter(Boolean);
-  const outside = strays.filter((x) => x.id.length === 4 || ids.some((id) => Number(id.slice(1)) >= 999));
+  const reached = [...ids, ...strays.map((x) => x.id)].includes(`${letter}999`) || ids.some((id) => id.length > 4);
+  const outside = strays.filter((x) => x.id.length === 4 || reached);
   if (from < 0 && outside.length) broken.push(`no table with the columns ${columns.join(', ')}`);
   return { rows, broken, strays: outside, ids, from, to };
 }
@@ -439,7 +440,7 @@ export function decide(dir, id, status, by, words, { after = false } = {}) {
   const said = quoted(doc.sections['Human decision']);
   const dated = ISO.test(doc.fm.decided || '');
   if (doc.fm.status === 'superseded' || (doc.fm.status !== 'proposed' && said && dated && doc.fm.decided_by)) throw new Error(`${id} is already ${doc.fm.status}; its words stay. Write a new decision, then: supersede ${id} <new id>`);
-  const other = said && (said !== quoted(quote(words)) || (doc.fm.decided_by && doc.fm.decided_by !== by) || (doc.fm.status !== 'proposed' && doc.fm.status !== status));
+  const other = said && (said !== quoted(quote(words)) || (doc.fm.decided_by && doc.fm.decided_by !== by) || (['accepted', 'rejected'].includes(doc.fm.status) && doc.fm.status !== status));
   if (other) throw new Error(`${id} already quotes "${said}" (${doc.fm.status}${doc.fm.decided_by ? `, ${doc.fm.decided_by}` : ''}); pass the same words, name and status to complete it`);
   const ts = dated ? doc.fm.decided : now();
   const fm = { status, decided: ts, decided_by: by };
@@ -589,12 +590,14 @@ export function renumber(dir, what) {
 // ---------- one writer at a time ----------
 // Every writing command reads a file and writes it back; two at once would lose one of the changes or take the
 // same id. The lock is shared by all worktrees of a repository. It is a help, never an obstacle: when it cannot be
-// had in a few seconds, the command warns and goes on. One older than 30 seconds was left behind and is removed.
-export function locked(dir, work, { wait = 5e3 } = {}) {
-  const release = takeLock(dir, wait);
+// had, the command warns and goes on. One older than `stale` was left behind and is removed; waiting takes longer than
+// that, so a killed command does not make the next ones write together.
+export const LOCK = { wait: 12e3, stale: 10e3 };
+export function locked(dir, work, { wait = LOCK.wait, stale = LOCK.stale } = {}) {
+  const release = takeLock(dir, wait, stale);
   try { return work(); } finally { release(); }
 }
-function takeLock(dir, wait) {
+function takeLock(dir, wait, stale) {
   const free = (why) => { console.error(`docdd: writing without a lock (${why}); do not write to this record from two places at once`); return () => {}; };
   const root = path.dirname(path.resolve(dir));
   const common = fs.existsSync(root) && git(root, 'rev-parse', '--git-common-dir')?.trim();
@@ -603,22 +606,23 @@ function takeLock(dir, wait) {
   const lock = path.join(place, common && place === path.resolve(root, common) ? 'docdd.lock' : '.docdd.lock');
   const mine = randomUUID();
   const holder = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
-  const old = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs > 30e3; } catch { return false; } };
+  const old = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs > stale; } catch { return false; } };
   const make = (f) => { try { fs.writeFileSync(f, mine, { flag: 'wx' }); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } };
   const drop = (f) => fs.rmSync(f, { force: true });
   try {
     for (const end = Date.now() + wait; !make(lock);) {
       const left = holder(lock);
       if (left !== null && old(lock)) {
-        // Only the one that makes the file named after this very lock may remove it, and only while it is there.
+        // Only the one that makes the file named after this very lock may remove it, and only while it is there: same
+        // words and still old, since a new lock is empty for a moment.
         const claim = `${lock}.${left.replace(/[^\w-]/g, '').slice(0, 40)}.old`;
-        if (make(claim)) { if (holder(lock) === left) drop(lock); drop(claim); } else if (old(claim)) drop(claim);
+        if (make(claim)) { if (holder(lock) === left && old(lock)) drop(lock); drop(claim); } else if (old(claim)) drop(claim);
       }
       if (Date.now() > end) return free(`${lock} is in use`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
     }
   } catch (e) { return free(e.message); }
-  return () => { try { if (holder(lock) === mine) drop(lock); } catch { /* removed after 30 seconds */ } };
+  return () => { try { if (holder(lock) === mine) drop(lock); } catch { /* removed as stale */ } };
 }
 
 // ---------- check ----------

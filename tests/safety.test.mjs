@@ -373,3 +373,31 @@ test('supersede follows the chain and refuses a circle', () => {
   assert.throws(() => T.supersede(dir, 'D003', 'D001'), /D003 replaces D002 already/);
   T.supersede(dir, 'D004', 'D001'); // recorded late: D001 was replaced meanwhile, and D003 is in force
 });
+
+test('lock: a command killed a moment ago delays the next one, but does not make it write without a lock', () => {
+  assert.ok(T.LOCK.wait > T.LOCK.stale + 1000);
+  const { root, dir } = repo();
+  fs.writeFileSync(path.join(root, '.git', 'docdd.lock'), 'killed');
+  assert.deepEqual(said(() => T.locked(dir, () => 'done', { stale: 200, wait: 5000 })), ['done', '']);
+});
+
+test('a decision whose status was mistyped by hand is repaired by decide', () => {
+  for (const status of ['Accepted', 'approved', '']) {
+    const { dir } = fresh();
+    const d = T.create(dir, 'decision', 'One');
+    T.decide(dir, 'D001', 'accepted', 'Ana', 'yes');
+    fs.writeFileSync(d, read(d).replace('status: accepted', `status: ${status}`).replace(/^decided: .*$/m, 'decided:'));
+    T.decide(dir, 'D001', 'accepted', 'Ana', 'yes');
+    assert.match(read(d), /^status: accepted$/m);
+  }
+});
+
+test('a register past 999 that is split by a blank line gives no id twice, and check names the rows', () => {
+  const { dir } = fresh();
+  const f = path.join(dir, 'risks.md');
+  T.riskAdd(dir, 'r', { owner: 'o' });
+  const row = read(f).split('\n').find((l) => l.startsWith('| R001'));
+  fs.writeFileSync(f, `${read(f)}\n${[998, 999, 1000, 1005].map((n) => row.replace('R001', `R${n}`)).join('\n')}\n`);
+  assert.ok(T.check(dir).problems.some((p) => p.includes('R1005 lies outside')));
+  assert.equal(T.riskAdd(dir, 'next', { owner: 'o' }), 'R1006');
+});
