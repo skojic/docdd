@@ -6,6 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { groupOf, projectName, checkouts, onBranch, git } from './links.mjs';
 
@@ -117,6 +118,7 @@ const REGISTERS = { R: { file: 'risks.md', columns: RISK_COLUMNS }, P: { file: '
 const rowId = (line, letter) => (line.match(new RegExp(`^\\|\\s*(${letter}\\d{3,})\\s*\\|`)) || [])[1];
 const isRule = (line) => /^\|[\s|:-]+\|\s*$/.test(line);
 //   rows      the register's rows; from, to: its lines in the file (from is -1 when there is no register)
+//   ids       every id in it, those of broken rows too
 //   broken    why it cannot be rewritten without losing something; strays: rows with such an id outside it
 export function readRegister(text, letter) {
   const { columns } = REGISTERS[letter];
@@ -136,8 +138,11 @@ export function readRegister(text, letter) {
     else if (cells.length > columns.length) broken.push(`line ${n + 1} has ${cells.length} cells for ${columns.length} columns (write a "|" inside a cell as "\\|")`);
     else rows.push(Object.fromEntries(columns.map((c, i) => [c, cells[i] ?? ''])));
   });
-  if (from < 0 && strays.length) broken.push(`no table with the columns ${columns.join(', ')}`);
-  return { rows, broken, strays, from, to };
+  // R2025 in another table is an ordinary word until the register itself has reached R999.
+  const ids = lines.slice(Math.max(from, 0), Math.max(to, 0)).map((l) => rowId(l, letter)).filter(Boolean);
+  const outside = strays.filter((x) => x.id.length === 4 || ids.some((id) => Number(id.slice(1)) >= 999));
+  if (from < 0 && outside.length) broken.push(`no table with the columns ${columns.join(', ')}`);
+  return { rows, broken, strays: outside, ids, from, to };
 }
 export const parseRisks = (text) => readRegister(text, 'R').rows;
 export const parseProposals = (text) => readRegister(text, 'P').rows;
@@ -260,16 +265,20 @@ function nextId(dir, letter) {
   const record = path.basename(path.resolve(dir));
   const kind = Object.keys(KINDS).find((k) => KINDS[k][1] === letter);
   const table = REGISTERS[letter]?.file;
-  const used = [];
+  const used = [], seen = []; // seen: found by its look only, so a long one counts only after 999
   for (const d of new Set([path.resolve(dir), ...checkouts(root).map((c) => path.join(c, record))])) {
-    used.push(...(kind ? listKind(d, kind).map((x) => idOf(x.name)) : readIf(path.join(d, table)).split('\n').map((l) => rowId(l, letter)).filter(Boolean)));
+    if (kind) { used.push(...listKind(d, kind).map((x) => idOf(x.name))); continue; }
+    const { ids, strays } = readRegister(readIf(path.join(d, table)), letter);
+    used.push(...ids); seen.push(...strays.map((x) => x.id));
   }
   const refs = (git(root, 'for-each-ref', '--format=%(refname)', '--no-merged=HEAD', 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean);
   if (refs.length) {
     const pattern = kind ? `^id: *${letter}[0-9]{3,}` : `^[|] *${letter}[0-9]{3,} *[|]`;
     const found = git(root, 'grep', '-ohE', '--no-color', pattern, ...refs, '--', `${record}/${kind ? KINDS[kind][0] : table}`) || '';
-    used.push(...found.match(new RegExp(`${letter}\\d{3,}`, 'g')) || []);
+    seen.push(...found.match(new RegExp(`${letter}\\d{3,}`, 'g')) || []);
   }
+  const long = [...used, ...seen].some((id) => id === `${letter}999`) || used.some((id) => id.length > 4);
+  used.push(...seen.filter((id) => long || id.length === 4));
   return letter + String(used.reduce((m, id) => Math.max(m, Number(id.slice(1))), 0) + 1).padStart(3, '0');
 }
 function findById(dir, id) {
@@ -430,7 +439,8 @@ export function decide(dir, id, status, by, words, { after = false } = {}) {
   const said = quoted(doc.sections['Human decision']);
   const dated = ISO.test(doc.fm.decided || '');
   if (doc.fm.status === 'superseded' || (doc.fm.status !== 'proposed' && said && dated && doc.fm.decided_by)) throw new Error(`${id} is already ${doc.fm.status}; its words stay. Write a new decision, then: supersede ${id} <new id>`);
-  if (said && said !== quoted(quote(words))) throw new Error(`${id} already quotes "${said}"; pass the same words to complete it`);
+  const other = said && (said !== quoted(quote(words)) || (doc.fm.decided_by && doc.fm.decided_by !== by) || (doc.fm.status !== 'proposed' && doc.fm.status !== status));
+  if (other) throw new Error(`${id} already quotes "${said}" (${doc.fm.status}${doc.fm.decided_by ? `, ${doc.fm.decided_by}` : ''}); pass the same words, name and status to complete it`);
   const ts = dated ? doc.fm.decided : now();
   const fm = { status, decided: ts, decided_by: by };
   if (after) fm.recorded_after = 'true';
@@ -448,7 +458,13 @@ export function supersede(dir, oldId, newId) {
   if (!next) throw new Error(`${newId} not found`);
   if (oldId === newId) throw new Error('a decision cannot supersede itself');
   if (doc.fm.status === 'superseded' && findById(dir, doc.fm.superseded_by)) throw new Error(`${oldId} is already superseded by ${doc.fm.superseded_by}`);
-  if (!['accepted', 'superseded'].includes(next.fm.status)) throw new Error(`${newId} is ${next.fm.status}; only an accepted decision can replace another`);
+  // The replacement may have been replaced since; what counts is where that ends.
+  let last = next;
+  for (const passed = new Set(); last.fm.status === 'superseded' && !passed.has(last.fm.id); last = findById(dir, last.fm.superseded_by) || last) {
+    if (last.fm.superseded_by === oldId) throw new Error(`${oldId} replaces ${last.fm.id} already; it cannot be replaced by it too`);
+    passed.add(last.fm.id);
+  }
+  if (last.fm.status !== 'accepted') throw new Error(`${last.fm.id} is ${last.fm.status}; only an accepted decision can replace another`);
   fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'superseded', superseded_by: newId }));
   return doc.file;
 }
@@ -572,45 +588,37 @@ export function renumber(dir, what) {
 
 // ---------- one writer at a time ----------
 // Every writing command reads a file and writes it back; two at once would lose one of the changes or take the
-// same id. The lock is shared by all worktrees of a repository. One left by a process that is gone is removed,
-// and so is one of ten minutes, which no command needs: its number may belong to another process by now.
-export function locked(dir, work, { wait = 20e3 } = {}) {
+// same id. The lock is shared by all worktrees of a repository. It is a help, never an obstacle: when it cannot be
+// had in a few seconds, the command warns and goes on. One older than 30 seconds was left behind and is removed.
+export function locked(dir, work, { wait = 5e3 } = {}) {
+  const release = takeLock(dir, wait);
+  try { return work(); } finally { release(); }
+}
+function takeLock(dir, wait) {
+  const free = (why) => { console.error(`docdd: writing without a lock (${why}); do not write to this record from two places at once`); return () => {}; };
   const root = path.dirname(path.resolve(dir));
   const common = fs.existsSync(root) && git(root, 'rev-parse', '--git-common-dir')?.trim();
   const place = [common && path.resolve(root, common), path.resolve(dir), root].find((p) => { try { fs.accessSync(p, fs.constants.W_OK); return true; } catch { return false; } });
-  if (!place) return work(); // nothing here can be written; the command itself says why
+  if (!place) return () => {}; // nothing here can be written; the command itself says why
   const lock = path.join(place, common && place === path.resolve(root, common) ? 'docdd.lock' : '.docdd.lock');
-  const mine = `${lock}.${process.pid}`;
-  const pid = String(process.pid);
-  const owner = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
-  const gone = (p) => { try { process.kill(Number(p), 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
-  const attempt = (f) => { try { f(); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } };
-  // A hard link appears with its content at once; some disks have none, and there the file is made directly.
-  const take = () => { try { return attempt(() => fs.linkSync(mine, lock)); } catch { return attempt(() => fs.writeFileSync(lock, pid, { flag: 'wx' })); } };
-  const ageOf = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs; } catch { return 0; } };
-  const abandoned = () => { const holder = owner(lock); return (!!holder && gone(holder)) || ageOf(lock) > 600e3; };
-  const end = Date.now() + wait;
-  fs.writeFileSync(mine, pid);
+  const mine = randomUUID();
+  const holder = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
+  const old = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs > 30e3; } catch { return false; } };
+  const make = (f) => { try { fs.writeFileSync(f, mine, { flag: 'wx' }); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } };
+  const drop = (f) => fs.rmSync(f, { force: true });
   try {
-    while (!take()) {
-      const holder = owner(lock);
-      if (abandoned()) {
-        // One at a time, and look again: whoever removed it first may have let a new writer in. A dead
-        // process cannot free its lock, so what is seen here stays true until it is removed.
-        const breaker = `${lock}.break`;
-        try {
-          if (attempt(() => fs.writeFileSync(breaker, pid, { flag: 'wx' }))) {
-            try { if (abandoned()) fs.rmSync(lock, { force: true }); } finally { fs.rmSync(breaker, { force: true }); }
-          } else if (ageOf(breaker) > 10e3) fs.rmSync(breaker, { force: true });
-        } catch (e) { if (Date.now() > end) throw e; }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-        continue;
+    for (const end = Date.now() + wait; !make(lock);) {
+      const left = holder(lock);
+      if (left !== null && old(lock)) {
+        // Only the one that makes the file named after this very lock may remove it, and only while it is there.
+        const claim = `${lock}.${left.replace(/[^\w-]/g, '').slice(0, 40)}.old`;
+        if (make(claim)) { if (holder(lock) === left) drop(lock); drop(claim); } else if (old(claim)) drop(claim);
       }
-      if (Date.now() > end) throw new Error(`the record is being written by process ${holder}; try again, or remove ${lock} if that is not a docdd command`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      if (Date.now() > end) return free(`${lock} is in use`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
     }
-    try { return work(); } finally { if (owner(lock) === pid) fs.rmSync(lock, { force: true }); }
-  } finally { fs.rmSync(mine, { force: true }); }
+  } catch (e) { return free(e.message); }
+  return () => { try { if (holder(lock) === mine) drop(lock); } catch { /* removed after 30 seconds */ } };
 }
 
 // ---------- check ----------
@@ -685,7 +693,7 @@ export function check(dir, source = 'cli') {
     for (const k of ['Opened', 'Updated']) if (!ISO.test(p[k])) add(where, `${k} "${p[k]}" is not an ISO timestamp`);
   }
   // R2025 or P4000 is an ordinary word until the record itself has ids that long.
-  const past999 = new Set([...ids].filter((id) => id?.length > 4).map((id) => id[0]));
+  const past999 = new Set([...ids].filter((id) => id?.length > 4 || /999$/.test(id || '')).map((id) => id[0]));
   // Ids written as "project:D003" cite another project's record and are not resolved here.
   const refCheck = (where, text) => {
     for (const m of new Set([...stripComments(text).matchAll(/(?:^|[^\w:])([DRCIP]\d{3,})\b/gm)].map((x) => x[1]))) if (!ids.has(m) && (m.length === 4 || past999.has(m[0]))) add(where, `refers to ${m}, which does not exist`);
@@ -774,7 +782,7 @@ export function check(dir, source = 'cli') {
       refCheck(where, `${r.Decisions} ${r['Last iteration']}`);
     }
   }
-  for (const m of findMarkers(root, dir)) if (!ids.has(m.id)) add(`${m.file}:${m.line}`, `code marker "decision: ${m.id}" names a decision that does not exist`);
+  for (const m of findMarkers(root, dir)) if (!ids.has(m.id) && (m.id.length === 4 || past999.has('D'))) add(`${m.file}:${m.line}`, `code marker "decision: ${m.id}" names a decision that does not exist`);
   for (const f of fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f))) {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
     if (/<!--\s*fill/.test(text)) add(f, 'has unfilled <!-- fill --> sections');

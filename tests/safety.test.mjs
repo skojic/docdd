@@ -83,17 +83,6 @@ test('commands at the same time lose nothing, in two worktrees too', async () =>
   assert.deepEqual(fs.readdirSync(path.join(root, '.git')).filter((n) => n.startsWith('docdd')), []);
 });
 
-test('lock: one of a process that is gone is removed, one in use is waited for', () => {
-  const { root, dir } = repo();
-  const lock = path.join(root, '.git', 'docdd.lock');
-  fs.writeFileSync(lock, String(spawnSync('node', ['-e', '']).pid));
-  assert.equal(T.locked(dir, () => 'done', { wait: 2000 }), 'done');
-  assert.ok(!fs.existsSync(lock));
-  fs.writeFileSync(lock, String(process.ppid));
-  assert.throws(() => T.locked(dir, () => 'done', { wait: 60 }), /being written by process/);
-  assert.equal(read(lock), String(process.ppid), 'left alone');
-});
-
 test('lock: works without git and leaves nothing behind; a failing command frees it', () => {
   const { root, dir } = fresh();
   assert.equal(cli(root, 'risk', 'add', 'r', '--owner', 'o').stdout.trim(), 'R001');
@@ -258,29 +247,6 @@ test('line breaks in titles, names and cells do not break the file; comments in 
   assert.match(read(i), /removed the <!-- fill --> marks · ok\n.*next · ok/);
 });
 
-test('lock: one of ten minutes is removed, also when its number is in use again', () => {
-  const { root, dir } = repo();
-  const lock = path.join(root, '.git', 'docdd.lock');
-  fs.writeFileSync(lock, String(process.ppid));
-  fs.utimesSync(lock, Date.now() / 1000 - 700, Date.now() / 1000 - 700);
-  assert.equal(T.locked(dir, () => 'done', { wait: 2000 }), 'done');
-});
-
-test('lock: many processes at an abandoned lock never get in together', async () => {
-  const { root, dir } = repo();
-  const lock = path.join(root, '.git', 'docdd.lock');
-  const log = path.join(root, 'log');
-  const work = `const T = await import(${JSON.stringify(SCRIPT)}); const fs = await import('node:fs'); while (Date.now() < +process.argv[1]); T.locked(${JSON.stringify(dir)}, () => { fs.appendFileSync(${JSON.stringify(log)}, 'in '); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3); fs.appendFileSync(${JSON.stringify(log)}, 'out '); });`;
-  for (let round = 0; round < 4; round++) {
-    fs.writeFileSync(lock, String(spawnSync('node', ['-e', '']).pid));
-    const start = Date.now() + 600; // together
-    const codes = await Promise.all(Array.from({ length: 10 }, () => new Promise((done) => spawn('node', ['--input-type=module', '-e', work, String(start)]).on('close', done))));
-    assert.deepEqual([...new Set(codes)], [0]);
-  }
-  assert.equal(read(log), 'in out '.repeat(40));
-  assert.deepEqual(fs.readdirSync(path.join(root, '.git')).filter((n) => n.startsWith('docdd')), []);
-});
-
 test('what check sends to decide, finish or supersede can be repaired there; recorded words stay', () => {
   const { dir } = fresh();
   const d = T.create(dir, 'decision', 'By hand');
@@ -338,4 +304,72 @@ test('status, report and metrics say which risks and proposals they could not re
   fs.appendFileSync(path.join(dir, 'proposals.md'), '| P002 | not closed\n');
   for (const text of [T.status(dir), read(T.report(dir))]) { assert.match(text, /not read.*R002 lies outside/i); assert.match(text, /not read.*proposals\.md.*does not end/i); }
   assert.equal(T.metrics(dir).register_lines_not_read, 2);
+});
+
+const age = (f, seconds) => fs.utimesSync(f, Date.now() / 1000 - seconds, Date.now() / 1000 - seconds);
+const said = (work) => { const real = console.error, out = []; console.error = (x) => out.push(x); try { return [work(), out.join()]; } finally { console.error = real; } };
+
+test('lock: an old one is removed; one in use is waited for, then the command warns and goes on', () => {
+  const { root, dir } = repo();
+  const lock = path.join(root, '.git', 'docdd.lock');
+  for (const content of ['someone', '', String(process.pid)]) { // an empty one too, left in the middle of writing
+    fs.writeFileSync(lock, content); age(lock, 40);
+    assert.deepEqual(said(() => T.locked(dir, () => 'done', { wait: 2000 })), ['done', '']);
+    assert.ok(!fs.existsSync(lock));
+    fs.writeFileSync(lock, content);
+    const [result, warning] = said(() => T.locked(dir, () => 'done', { wait: 50 }));
+    assert.equal(result, 'done'); assert.match(warning, /without a lock .*docdd\.lock is in use/);
+    assert.equal(read(lock), content, 'left alone');
+  }
+  fs.rmSync(lock); fs.mkdirSync(lock); // a lock that cannot even be read
+  assert.equal(said(() => T.locked(dir, () => 'done', { wait: 50 }))[0], 'done');
+});
+
+test('lock: many processes at an abandoned lock never get in together', async () => {
+  const { root, dir } = repo();
+  const lock = path.join(root, '.git', 'docdd.lock');
+  const log = path.join(root, 'log');
+  const work = `const T = await import(${JSON.stringify(SCRIPT)}); const fs = await import('node:fs'); while (Date.now() < +process.argv[1]); T.locked(${JSON.stringify(dir)}, () => { fs.appendFileSync(${JSON.stringify(log)}, 'in '); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3); fs.appendFileSync(${JSON.stringify(log)}, 'out '); }, { wait: 20000 });`;
+  for (let round = 0; round < 4; round++) {
+    fs.writeFileSync(lock, 'gone'); age(lock, 40);
+    const start = Date.now() + 600; // together
+    const codes = await Promise.all(Array.from({ length: 10 }, () => new Promise((done) => spawn('node', ['--input-type=module', '-e', work, String(start)]).on('close', done))));
+    assert.deepEqual([...new Set(codes)], [0]);
+  }
+  assert.equal(read(log), 'in out '.repeat(40));
+  assert.deepEqual(fs.readdirSync(path.join(root, '.git')).filter((n) => n.startsWith('docdd')), []);
+});
+
+test('R2025 in another table and D2025 in a code comment are no ids before 999', () => {
+  const { root, dir } = fresh();
+  const f = path.join(dir, 'risks.md');
+  fs.appendFileSync(f, '\n| Id | Why |\n|---|---|\n| R2025 | annual |\n');
+  fs.writeFileSync(path.join(root, 'a.js'), `// ${'decision'}: D2025 of the court\n`);
+  assert.deepEqual(T.check(dir).problems, []);
+  assert.equal(T.riskAdd(dir, 'r', { owner: 'o' }), 'R001');
+  git(root, 'init', '-q', '-b', 'main'); commit(root); git(root, 'checkout', '-qb', 'b'); fs.appendFileSync(f, 'x\n'); commit(root); git(root, 'checkout', '-q', 'main');
+  assert.equal(T.riskAdd(dir, 'r', { owner: 'o' }), 'R002', 'nor on another branch');
+  fs.writeFileSync(f, read(f).replace('| R002', '| R999'));
+  assert.ok(T.check(dir).problems.some((p) => p.includes('R2025 lies outside')));
+});
+
+test('completing a decision changes neither its result nor its person', () => {
+  const { dir } = fresh();
+  const d = T.create(dir, 'decision', 'One');
+  T.decide(dir, 'D001', 'accepted', 'Ana', 'yes');
+  fs.writeFileSync(d, read(d).replace(/^decided: .*$/m, 'decided: 2026-12-01'));
+  assert.throws(() => T.decide(dir, 'D001', 'rejected', 'Ana', 'yes'), /same words, name and status/);
+  assert.throws(() => T.decide(dir, 'D001', 'accepted', 'Bob', 'yes'), /same words, name and status/);
+  T.decide(dir, 'D001', 'accepted', 'Ana', 'yes');
+  assert.match(read(d), /^decided: \d{4}-\d\d-\d\dT/m);
+});
+
+test('supersede follows the chain and refuses a circle', () => {
+  const { dir } = fresh();
+  for (const n of [1, 2, 3, 4]) { T.create(dir, 'decision', `N${n}`); T.decide(dir, `D00${n}`, 'accepted', 'O', 'yes'); }
+  T.supersede(dir, 'D001', 'D002');
+  assert.throws(() => T.supersede(dir, 'D002', 'D001'), /D002 replaces D001 already/);
+  T.supersede(dir, 'D002', 'D003');
+  assert.throws(() => T.supersede(dir, 'D003', 'D001'), /D003 replaces D002 already/);
+  T.supersede(dir, 'D004', 'D001'); // recorded late: D001 was replaced meanwhile, and D003 is in force
 });
