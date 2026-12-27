@@ -94,7 +94,7 @@ test('the agent decides with a reason; the report shows it once; the human can o
   assert.deepEqual([m.decisions_by_agent, m.decisions_under_60s, m.median_hours_proposed_to_decided], [1, 0, null]);
   const report = T.report(dir);
   const shown = read(report); fs.rmSync(report); // unfilled
-  assert.match(shown, /## Decided by the agent\n- D001 · Name of the helper: costs \$1, easy to undo/);
+  assert.match(shown, /## Decided by the agent, not shown in an earlier report\n- D001 · Name of the helper: costs \$1, easy to undo/);
   T.decide(dir, 'D001', 'rejected', 'Owner', 'no, the other one');
   const text = read(f);
   assert.match(text, /status: rejected/); assert.match(text, /decided_by: Owner/);
@@ -156,4 +156,80 @@ test('privacy: new lines of a public record are named, old ones and private repo
     found = T.privacy(dir);
     assert.ok(found.length && found.every((x) => /decisions\/D001.*password or key/.test(x)), 'keys in every repository, in files not added yet too');
   } finally { delete process.env.DOCDD_VISIBILITY; process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json'); }
+});
+
+test('every decision of the agent is shown in one report: also after a merge, and when a report is written again', () => {
+  const { dir } = fresh();
+  const section = (f) => read(f).match(/## Decided by the agent[^\n]*\n([\s\S]*?)\n\n/)[1];
+  decision(dir, 'One'); T.decideByAgent(dir, 'D001', 'small');
+  const first = T.report(dir);
+  const again = T.report(dir);
+  assert.match(section(again), /D001/, 'the unwritten one was replaced, or came first in another minute');
+  if (first !== again) fs.rmSync(first);
+  fs.writeFileSync(again, read(again).replace(/<!-- fill[\s\S]*?-->/g, 'written'));
+  const f = decision(dir, 'From a branch'); T.decideByAgent(dir, 'D002', 'small');
+  fs.writeFileSync(f, read(f).replace(/^decided: .*$/m, 'decided: 2020-01-01T10:00:00+01:00'));
+  const next = T.report(dir);
+  assert.notEqual(next, again); assert.match(read(again), /written/, 'a written report is never replaced');
+  assert.match(section(next), /D002/); assert.doesNotMatch(section(next), /D001/);
+  assert.ok(path.basename(next) > path.basename(again), 'and the newest sorts last');
+});
+
+test('comment marks in fixes and steps hide nothing; renumber looks into the fixes', () => {
+  const { dir } = fresh();
+  const lines = ['left an open <!-- in the page · fixed', 'second, see D001 · ok', 'removed a stray --> · ok'];
+  T.create(dir, 'iteration', 'One');
+  for (const l of lines) { T.fix(dir, l); T.step(dir, 'I001', l); }
+  const m = T.metrics(dir);
+  assert.deepEqual([m.small_fixes, m.steps_recorded_live], [3, 3]);
+  assert.match(T.status(dir), /small fixes: 3, the latest: .*removed a stray --> · ok/);
+  const f = decision(dir, 'Mine'); fs.writeFileSync(f.replace('mine', 'theirs'), read(f));
+  assert.ok(T.renumber(dir, 'D001-theirs.md').mentions.some((x) => x.startsWith('fixes.md:')));
+});
+
+test('privacy: what a commit still holds is named after it was edited out; an unknown visibility is said', () => {
+  const p = setup();
+  const dir = path.join(p.shop, 'documentation');
+  const commit = (m) => { git(p.shop, 'add', '-A'); git(p.shop, 'commit', '-qm', m); };
+  try {
+    commit('base'); git(p.top, 'init', '-q', '--bare', 'o.git'); git(p.shop, 'remote', 'add', 'origin', path.join(p.top, 'o.git')); git(p.shop, 'push', '-q', 'origin', 'main');
+    const key = `${'ghp'}_${'a1B2'.repeat(9)}`;
+    T.fix(dir, `key ${key} and /Users/ana/x · ok`); commit('oops');
+    const f = path.join(dir, 'fixes.md'); fs.writeFileSync(f, read(f).replace(key, '[...]').replace('/Users/ana/x', '~')); commit('out');
+    process.env.DOCDD_VISIBILITY = 'public';
+    let found = T.privacy(dir).join('\n');
+    assert.match(found, /fixes\.md:\d+ in commit \w+, changed since, holds what looks like a password or key; rewrite that commit/);
+    assert.match(found, /in commit \w+, changed since, holds a home folder; this repository is public; rewrite/);
+    process.env.DOCDD_VISIBILITY = 'unknown';
+    T.fix(dir, '++ as in Shop market · ok');
+    found = T.privacy(dir).join('\n');
+    assert.match(found, /the name of another project, shop-market; whether this repository is public could not be found out/);
+    git(p.shop, 'push', '-q', 'origin', 'main'); fs.rmSync(f);
+    assert.deepEqual(T.privacy(dir), [], 'pushed: nothing new');
+  } finally { delete process.env.DOCDD_VISIBILITY; process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json'); }
+});
+
+test('privacy: the repository pushed to is the one asked about, by any address; no answer is not "private"', () => {
+  const { root, dir } = fresh();
+  const bin = path.join(root, '..', `bin-${path.basename(root)}`); fs.mkdirSync(bin);
+  const tool = (name, code) => { fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${code}\n`); fs.chmodSync(path.join(bin, name), 0o755); };
+  tool('gh', 'echo "$3" >> "$ASKED"; case "$3" in github.com/me/pub) echo PUBLIC;; github.com/me/priv) echo PRIVATE;; *) exit 1;; esac');
+  tool('ssh', 'case "$2" in work) echo "hostname github.com";; *) echo "hostname $2";; esac');
+  const asked = path.join(bin, 'asked');
+  git(root, 'init', '-q', '-b', 'main'); git(root, 'remote', 'add', 'upstream', 'https://github.com/other/pub.git'); git(root, 'remote', 'add', 'origin', 'x');
+  T.fix(dir, 'in /Users/ana/x · ok');
+  const old = process.env.PATH;
+  const says = (url) => {
+    git(root, 'remote', 'set-url', 'origin', url);
+    const r = spawnSync('node', [SCRIPT, 'check'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${old}`, ASKED: asked } });
+    assert.equal(r.status, 0, r.stderr);
+    return /repository is public\)/.test(r.stdout) ? 'public' : /could not be found out/.test(r.stdout) ? 'unknown' : 'silent';
+  };
+  for (const url of ['https://github.com/me/pub.git', 'https://token@github.com/me/pub', 'git@github.com:me/pub.git', 'work:me/pub.git', 'ssh://git@github.com:22/me/pub.git']) assert.equal(says(url), 'public', url);
+  assert.equal(read(asked).trim().split('\n').length, 1, 'remembered');
+  assert.equal(says('https://github.com/me/priv.git'), 'silent');
+  assert.equal(says('https://github.com/me/nobody.git'), 'unknown');
+  assert.equal(says('https://gitlab.com/me/pub.git'), 'unknown');
+  assert.equal(says('/some/folder.git'), 'silent');
+  assert.doesNotMatch(read(asked), /other/);
 });

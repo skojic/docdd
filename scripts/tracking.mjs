@@ -85,6 +85,8 @@ function replaceSection(text, name, content) {
 const oneLine = (s) => String(s).trim().replace(/\s*[\r\n]+\s*/g, ' '); // a line break would end a heading, a step or a frontmatter value
 const blank = (s) => typeof s !== 'string' || !s.trim();
 // The words quoted in a section, without the marks; '' when there are none.
+const withoutHint = (section) => (section || '').replace(/^\s*<!--[\s\S]*?-->/, '').trim(); // the template's; a step may itself name a comment
+const stepLines = (doc) => withoutHint(doc.sections['Steps']).split('\n').filter((l) => l.startsWith('- '));
 const quoted = (section) => (section || '').split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, '')).join('\n').trim();
 const quote = (s) => s.split(/\r\n|\r|\n/).map((l) => `> ${l}`).join('\n');
 export const slugify = (s) => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'untitled';
@@ -411,7 +413,7 @@ export function step(dir, id, what) {
   const doc = findById(dir, id);
   if (!doc) throw new Error(`${id} not found`);
   if (doc.fm.status === 'done') throw new Error(`${id} is done; record new work in a new iteration`);
-  const current = (doc.sections['Steps'] || '').replace(/^\s*<!--[\s\S]*?-->/, '').trim(); // only the template's hint goes; a step may name a comment
+  const current = withoutHint(doc.sections['Steps']);
   const line = `- ${now()} · ${oneLine(what)}`;
   fs.writeFileSync(doc.file, replaceSection(doc.text, 'Steps', current ? `${current}\n${line}` : line));
   return line;
@@ -430,7 +432,7 @@ export function fix(dir, what) {
   fs.writeFileSync(file, `${fs.readFileSync(file, 'utf8').trimEnd()}\n${line}\n`);
   return line;
 }
-const fixLines = (dir) => stripComments(readIf(path.join(dir, FIXES))).split('\n').filter((l) => l.startsWith('- '));
+const fixLines = (dir) => readIf(path.join(dir, FIXES)).split('\n').filter((l) => l.startsWith('- '));
 // What a finished iteration still lacks.
 const sectionProblems = (doc) => ITERATION_SECTIONS.flatMap((s) => {
   const c = stripComments(doc.sections[s]);
@@ -609,11 +611,13 @@ export function renumber(dir, what) {
   const mentions = [];
   const mention = new RegExp(`(?<![\\w:])${old}(?!\\d)`);
   const heading = new RegExp(`^(?:id:|# ${old}(?!\\d)|### ${old}-\\d)`);
-  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md'].map((f) => path.join(dir, f))];
+  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md', FIXES].map((f) => path.join(dir, f))];
   for (const f of files) {
     const isItem = !!kind && idOf(path.basename(f)) === old || path.basename(f).startsWith(`${id}-`);
     const isRegister = !kind && path.basename(f) === REGISTERS[old[0]].file;
-    readIf(f).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, '')).split('\n').forEach((l, i) => {
+    // The template's hints name the item itself; elsewhere a comment mark is text.
+    const text = isItem ? readIf(f).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, '')) : readIf(f);
+    text.split('\n').forEach((l, i) => {
       const own = (isItem && heading.test(l)) || (isRegister && rowId(l, old[0]) === old && !mention.test(l.replace(old, '')));
       if (mention.test(l) && !own) mentions.push(`${path.relative(dir, f)}:${i + 1}`);
     });
@@ -667,52 +671,83 @@ const PRIVATE = [
   [/[\w.+-]+@(?!example\.|users\.noreply\.)[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b/i, 'an e-mail address'],
   [/\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b/, 'an address in a private network'],
 ];
-// Whether the project's repository on GitHub is public: asked with gh, at most once a day. Unknown counts as no.
-function isPublic(root) {
-  if (process.env.DOCDD_VISIBILITY) return process.env.DOCDD_VISIBILITY === 'public';
-  const url = git(root, 'remote', 'get-url', 'origin')?.trim();
-  if (!url || !/github\.com[:/]/.test(url)) return false;
-  const common = git(root, 'rev-parse', '--git-common-dir')?.trim();
-  const cache = path.join(path.resolve(root, common), 'docdd-visibility.json');
-  try { const c = JSON.parse(fs.readFileSync(cache, 'utf8')); if (c.url === url && Date.now() - c.at < (c.public === null ? 600e3 : 864e5)) return !!c.public; } catch { /* not asked yet */ }
-  let answer = null; // no gh, no network, not signed in: asked again in ten minutes
-  try { answer = execFileSync('gh', ['repo', 'view', '--json', 'visibility', '-q', '.visibility'], { cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'PUBLIC'; } catch { /* unknown */ }
-  try { fs.writeFileSync(cache, JSON.stringify({ url, public: answer, at: Date.now() })); } catch { /* asked again next time */ }
-  return !!answer;
+// The repository a push from here goes to: { repo: 'owner/name' } on GitHub, { repo: '' } elsewhere, or null when
+// there is none or it is a folder on this machine.
+function pushTarget(root) {
+  const remotes = (git(root, 'remote') || '').split('\n').filter(Boolean);
+  const branch = git(root, 'symbolic-ref', '--quiet', 'HEAD')?.trim();
+  const push = branch && git(root, 'for-each-ref', '--format=%(push:remotename)', branch)?.trim();
+  const remote = [push, git(root, 'config', 'remote.pushDefault')?.trim(), 'origin', remotes[0]].find((x) => x && remotes.includes(x));
+  const url = remote && git(root, 'remote', 'get-url', '--push', remote)?.trim();
+  if (!url) return null;
+  const [, scheme, host, where] = url.match(/^(\w[\w+.-]*):\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/(.+)$/) || url.match(/^()(?:[^@/]+@)?([^/:]{2,}):(.+)$/) || [];
+  if (!host || scheme === 'file') return null;
+  let real = host;
+  // An alias from the ssh settings, as people with two accounts use. This reads settings; it does not connect.
+  if (!/^https?$/.test(scheme) && !host.startsWith('-')) try { real = execFileSync('ssh', ['-G', host], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).match(/^hostname (.+)$/m)?.[1] || host; } catch { /* no ssh */ }
+  const repo = where.replace(/^\/|\/$|\.git\/?$/g, '');
+  return { repo: /^(?:(?:www|ssh)\.)?github\.com$/i.test(real) && /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : '' };
 }
-// Lines of the record that are not on the main branch of the remote yet: { file, line, text }.
+// 'public', 'private' or 'unknown'. Asked with gh; "public" is remembered for a day, the others for ten minutes.
+function visibility(root) {
+  if (process.env.DOCDD_VISIBILITY) return process.env.DOCDD_VISIBILITY;
+  const target = pushTarget(root);
+  if (!target) return 'private';
+  if (!target.repo) return 'unknown';
+  const cache = path.join(path.resolve(root, git(root, 'rev-parse', '--git-common-dir')?.trim() || '.git'), 'docdd-visibility.json');
+  try { const c = JSON.parse(fs.readFileSync(cache, 'utf8')); if (c.repo === target.repo && Date.now() - c.at < (c.answer === 'public' ? 864e5 : 600e3)) return c.answer; } catch { /* not asked yet */ }
+  let answer = 'unknown'; // no gh, no network, not signed in
+  try { answer = execFileSync('gh', ['repo', 'view', `github.com/${target.repo}`, '--json', 'visibility', '-q', '.visibility'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'PUBLIC' ? 'public' : 'private'; } catch { /* unknown */ }
+  try { fs.writeFileSync(cache, JSON.stringify({ repo: target.repo, answer, at: Date.now() })); } catch { /* asked again next time */ }
+  return answer;
+}
+// The added lines in git's patch text: { file, line, text, commit }. Counts lines, so that text cannot pass for a header.
+function addedLines(patch) {
+  const out = [];
+  let file = '', commit = '', n = 0, plus = 0, minus = 0;
+  for (const l of patch.split('\n')) {
+    if (plus > 0 && l.startsWith('+')) { out.push({ file, line: n++, text: l.slice(1), commit }); plus--; continue; }
+    if (minus > 0 && l.startsWith('-')) { minus--; continue; }
+    const hunk = l.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (hunk) { minus = Number(hunk[1] ?? 1); n = Number(hunk[2]); plus = Number(hunk[3] ?? 1); } else if (l.startsWith('+++ ')) file = l.slice(4).replace(/\t$/, '');
+    else if (l.startsWith('commit ')) commit = l.slice(7);
+  }
+  return out;
+}
+// Lines of the record that are not on the main branch of the remote yet: as they are now, and those that a commit
+// still holds although they were changed since.
 function newLines(root, dir) {
   const rel = path.relative(root, path.resolve(dir));
   const main = ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master'].find((x) => git(root, 'rev-parse', '--verify', '--quiet', x));
   const base = main && git(root, 'merge-base', 'HEAD', main)?.trim();
-  const out = [];
-  const whole = (f) => readIf(path.join(root, f)).split('\n').forEach((text, i) => out.push({ file: f, line: i + 1, text }));
-  if (!base) { for (const f of (git(root, 'ls-files', '-z', '-co', '--exclude-standard', '--', rel) || '').split('\0').filter((f) => f.endsWith('.md'))) whole(f); return out; }
-  let file = '', n = 0;
-  for (const l of (git(root, '-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-prefix', '--relative', '--unified=0', base, '--', rel) || '').split('\n')) {
-    if (l.startsWith('+++ ')) file = l.slice(4).replace(/\t$/, '');
-    else if (l.startsWith('@@')) n = Number(l.match(/\+(\d+)/)[1]);
-    else if (l.startsWith('+')) out.push({ file, line: n++, text: l.slice(1) });
-  }
-  for (const f of (git(root, 'ls-files', '-z', '-o', '--exclude-standard', '--', rel) || '').split('\0').filter((f) => f.endsWith('.md'))) whole(f);
-  return out;
+  const patch = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-prefix', '--relative', '--unified=0'];
+  const names = (...a) => (git(root, 'ls-files', '-z', ...a, '--exclude-standard', '--', rel) || '').split('\0').filter((f) => f.endsWith('.md'));
+  const out = base ? addedLines(git(root, '-c', 'core.quotePath=false', 'diff', ...patch, base, '--', rel) || '') : [];
+  for (const f of base ? names('-o') : names('-c', '-o')) readIf(path.join(root, f)).split('\n').forEach((text, i) => out.push({ file: f, line: i + 1, text, commit: '' }));
+  const now = new Set(out.map((l) => l.text));
+  const past = git(root, 'rev-parse', '--verify', '--quiet', 'HEAD') ? git(root, '-c', 'core.quotePath=false', 'log', '--no-show-signature', '--format=commit %h', '-p', ...patch, base ? `${base}..HEAD` : 'HEAD', '--', rel) : '';
+  return { lines: [...out, ...addedLines(past || '').filter((l) => !now.has(l.text))], unread: past === null };
 }
 // Warnings, not failures: a pattern cannot know what is private, and may be wrong.
 export function privacy(dir) {
   const root = path.dirname(path.resolve(dir));
   if (git(root, 'rev-parse', '--git-dir') === null) return [];
-  const lines = newLines(root, dir);
-  const warn = (l, what) => `${l.file}:${l.line} holds ${what}`;
-  const out = lines.filter((l) => SECRET.test(l.text)).map((l) => `${warn(l, 'what looks like a password or key')}; take it out, and replace the key if it was pushed`);
-  if (!lines.length || !isPublic(root)) return out;
-  const names = linkedNames(root);
-  for (const l of lines) {
-    const found = PRIVATE.filter(([p]) => p.test(l.text)).map(([, what]) => what);
-    const name = names.find((x) => new RegExp(`(?<![\\w-])${x.replace(/[.]/g, '\\.')}(?![\\w-])`, 'i').test(l.text));
-    if (name) found.push(`the name of another project, ${name}`);
-    if (found.length) out.push(`${warn(l, found.join(' and '))}; this repository is public`);
-  }
-  return out;
+  const { lines, unread: noHistory } = newLines(root, dir);
+  const warn = (l, what) => `${l.file}:${l.line} ${l.commit ? `in commit ${l.commit}, changed since, ` : ''}holds ${what}`;
+  const advice = (l) => (l.commit ? 'rewrite that commit before it is pushed, or the push publishes it' : 'take it out');
+  const out = lines.filter((l) => SECRET.test(l.text)).map((l) => `${warn(l, 'what looks like a password or key')}; ${advice(l)}, and replace the key if it was pushed`);
+  if (noHistory) out.push('the commits not pushed yet could not be read, so they were not searched for private details');
+  const names = linkedNames(root).map((name) => [name, new RegExp(`(?<![\\w-])${name.replace(/[.]/g, '\\.').replace(/-+/g, '[^\\w.]+')}(?![\\w-])`, 'i')]);
+  const found = lines.flatMap((l) => {
+    const what = PRIVATE.filter(([p]) => p.test(l.text)).map(([, x]) => x);
+    const name = names.find(([, p]) => p.test(l.text))?.[0];
+    if (name) what.push(`the name of another project, ${name}`);
+    return what.length ? [[l, what.join(' and ')]] : [];
+  });
+  const seen = found.length ? visibility(root) : 'private'; // asked only when it matters
+  if (seen === 'private') return out;
+  const why = seen === 'public' ? 'this repository is public' : 'whether this repository is public could not be found out';
+  return [...out, ...found.map(([l, what]) => `${warn(l, what)}; ${why}${l.commit ? `; ${advice(l)}` : ''}`)];
 }
 
 // ---------- check ----------
@@ -803,7 +838,7 @@ export function check(dir, source = 'cli') {
     }
   };
   stampCheck(FIXES, 'fix', fixLines(dir));
-  refCheck(FIXES, fixLines(dir).join('\n'));
+  for (const l of fixLines(dir)) refCheck(FIXES, l);
   const undeclared = inProgress.filter((d) => !d.fm.parallel_with);
   if (undeclared.length > 1) add('iterations', `${undeclared.length} iterations in progress without a parallel_with line (${undeclared.map((d) => d.fm.id).join(', ')}); finish one, or open the second with --parallel`);
   for (const d of all.iteration.filter((x) => x.fm.parallel_with)) {
@@ -819,7 +854,7 @@ export function check(dir, source = 'cli') {
       if (!d.fm.finished) add(where, 'done without a finished timestamp (use: tracking.mjs finish)');
       for (const p of sectionProblems(d)) add(where, p);
     }
-    stampCheck(where, 'step', stripComments(d.sections['Steps']).split('\n').filter((l) => l.startsWith('- ')));
+    stampCheck(where, 'step', stepLines(d));
     refCheck(where, d.body);
     // Finished work is history: code moves on. `finish` looked at its paths once.
     if (d.fm.status === 'in-progress' && underNewRules(info, d)) pathCheck(where, `${d.sections['Steps'] || ''}\n${d.sections['Evidence'] || ''}`);
@@ -899,7 +934,7 @@ function health(dir) {
   const decs = listKind(dir, 'decision');
   let live = 0, reconstructed = 0, shared = 0;
   for (const d of its) {
-    const lines = stripComments(d.sections['Steps']).split('\n').filter((l) => l.startsWith('- '));
+    const lines = stepLines(d);
     const stamps = lines.filter((l) => /^- \d{4}-/.test(l)).map((l) => l.slice(2).split(' · ')[0].trim());
     live += stamps.length;
     reconstructed += lines.filter((l) => l.startsWith('- reconstructed · ')).length;
@@ -922,6 +957,7 @@ function overlapping(its, src) {
   return its.filter((d) => d !== src && Date.parse(d.fm.started) < end(src) && end(d) > Date.parse(src.fm.started));
 }
 
+const BY_AGENT = 'Decided by the agent';
 const RECENT = 10; // of decisions, iterations and fixes; the folders hold the rest
 const older = (n, where) => (n > 0 ? [`\n${n} older not listed: \`${where}\`.`] : []);
 const reportFiles = (dir) => fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f)).sort();
@@ -945,9 +981,13 @@ export function report(dir, { from = '' } = {}) {
   const openRisks = risks.filter((r) => r.Status === 'open');
   const unanswered = chs.flatMap((d) => parsePoints(d.sections['Points']).filter((p) => !p.fields.Outcome).map((p) => ({ ...p, file: d.name })));
   const h = health(dir);
-  const before = reportFiles(dir).at(-1);
-  const since = before ? Date.parse(parseDoc(readIf(path.join(dir, before))).fm.generated) || 0 : 0;
-  const byAgent = decs.filter((d) => d.fm.decided_by === AGENT && d.fm.status === 'accepted' && Date.parse(d.fm.decided) >= since);
+  // A report of the same minute is replaced only while its summary is unwritten.
+  let file = path.join(dir, `state-report-${day(ts)}-${hhmm(ts)}.md`);
+  if (/^## /m.test(readIf(file)) && !/<!--\s*fill/.test(readIf(file))) file = file.replace(/\.md$/, `${ts.slice(17, 19)}.md`);
+  // What the agent decided is shown until a report has shown it; dates would miss what a merge brings later.
+  const shown = new Set(reportFiles(dir).map((f) => path.join(dir, f)).filter((f) => f !== file)
+    .flatMap((f) => Object.entries(parseDoc(readIf(f)).sections).filter(([name]) => name.startsWith(BY_AGENT)).flatMap(([, text]) => [...text.matchAll(/^- (D\d{3,}) ·/gm)].map((m) => m[1]))));
+  const byAgent = decs.filter((d) => d.fm.decided_by === AGENT && d.fm.status === 'accepted' && !shown.has(d.fm.id));
   const decided = decs.filter((d) => d.fm.status !== 'proposed').sort((a, b) => (Date.parse(a.fm.decided) || 0) - (Date.parse(b.fm.decided) || 0));
   const fixes = fixLines(dir);
   const notRead = (letter) => unread(dir, letter).map(({ file, what }) => `\n- Not read, so not listed here: ${file}, ${what}`).join('');
@@ -979,7 +1019,7 @@ export function report(dir, { from = '' } = {}) {
     '## Awaiting a human decision',
     awaiting.length ? awaiting.map((d) => `- ${d.fm.id} · ${d.fm.title} (proposed ${d.fm.proposed})`).join('\n') : 'Nothing.',
     '',
-    `## Decided by the agent${before ? ' since the last report' : ''}`,
+    `## ${BY_AGENT}, not shown in an earlier report`,
     byAgent.length ? byAgent.map((d) => `- ${d.fm.id} · ${d.fm.title}: ${agentReason(d)}`).join('\n') : 'Nothing.',
     '',
     '## Unanswered challenge points',
@@ -1019,7 +1059,6 @@ export function report(dir, { from = '' } = {}) {
     '<!-- fill: the next 1–5 steps, each tied to an iteration, decision, risk, proposal or challenge id above. -->',
     '',
   ].join('\n');
-  const file = path.join(dir, `state-report-${day(ts)}-${hhmm(ts)}.md`);
   fs.writeFileSync(file, out);
   return file;
 }
