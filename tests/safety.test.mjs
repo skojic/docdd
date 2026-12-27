@@ -215,3 +215,15 @@ test('another table below the risks stays as it is; a second copy of the risk he
   assert.equal(read(f).split('\n').filter((l) => l === line).length, 1);
   assert.deepEqual(T.parseRisks(read(f)).map((r) => r.ID), ['R001', 'R002']);
 });
+
+test('proposal rows in risks.md and risk rows in proposals.md are left alone', () => {
+  const { dir } = fresh();
+  T.riskAdd(dir, 'r', { owner: 'o' }); T.proposalAdd(dir, 'p');
+  const [risks, proposals] = ['risks.md', 'proposals.md'].map((f) => path.join(dir, f));
+  const other = (id) => `\n| Id | Why |\n|---|---|\n| ${id} | related |\n`;
+  fs.appendFileSync(risks, other('P003')); fs.appendFileSync(proposals, other('R003'));
+  T.riskSet(dir, 'R001', 'closed'); T.riskAdd(dir, 'r2', { owner: 'o' });
+  T.proposalSet(dir, 'P001', 'done'); T.proposalAdd(dir, 'p2');
+  assert.ok(read(risks).endsWith(other('P003')));
+  assert.ok(read(proposals).endsWith(other('R003')));
+});

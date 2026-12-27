@@ -118,8 +118,10 @@ function parseTable(text, rowTest, columns) {
   }
   return rows;
 }
-export const parseRisks = (text) => parseTable(text, /^\|\s*R\d{3,}\s*\|/, RISK_COLUMNS);
-export const parseProposals = (text) => parseTable(text, /^\|\s*P\d{3,}\s*\|/, PROPOSAL_COLUMNS);
+const RISK_ROW = /^\|\s*R\d{3,}\s*\|/;
+export const parseRisks = (text) => parseTable(text, RISK_ROW, RISK_COLUMNS);
+const PROPOSAL_ROW = /^\|\s*P\d{3,}\s*\|/;
+export const parseProposals = (text) => parseTable(text, PROPOSAL_ROW, PROPOSAL_COLUMNS);
 export function parseCodeMap(text) {
   const rows = [];
   let header = false;
@@ -145,8 +147,9 @@ function writeTable(file, columns, rows) {
   while (i < afterLines.length && afterLines[i].startsWith('|')) i++;
   // Rows below a blank line, as a merge by hand may leave them, were read too and are now in the table above.
   // Of other tables below, nothing is touched: a header goes only when it is this table's, with the line under it.
+  const own = columns === RISK_COLUMNS ? RISK_ROW : PROPOSAL_ROW; // exactly the rows that were read
   const isHeader = (l) => /^\|/.test(l || '') && splitRow(l).join('|') === columns.join('|');
-  const rest = afterLines.slice(i).filter((l, n, all) => !/^\|\s*[RP]\d{3,}\s*\|/.test(l) && !isHeader(l) && !(isHeader(all[n - 1]) && /^\|[\s|:-]+\|$/.test(l)));
+  const rest = afterLines.slice(i).filter((l, n, all) => !own.test(l) && !isHeader(l) && !(isHeader(all[n - 1]) && /^\|[\s|:-]+\|$/.test(l)));
   fs.writeFileSync(file, before + table + '\n' + rest.join('\n'));
 }
 const readIf = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
