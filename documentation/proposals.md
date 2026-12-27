@@ -14,3 +14,4 @@ Proposals for improvement that outlive the iteration they came from. Rows are wr
 | P008 | Behaviour evals for the skill: today only the script is tested, not whether an agent follows SKILL.md | open | I011 | 2026-12-26T13:58:25+01:00 | 2026-12-26T13:58:25+01:00 |  |
 | P009 | renumber does not list mentions written as project:D001, in the own project or in a linked one | open | I024 | 2026-12-27T08:41:51+01:00 | 2026-12-27T08:41:51+01:00 |  |
 | P010 | The lock does not hold when one session cannot write to .git and another can, on a computer that sleeps over 30 seconds in the middle of a command, or for a command that takes longer than that | open | I024 | 2026-12-27T08:41:51+01:00 | 2026-12-27T08:47:53+01:00 | since I025 the limit is 10 seconds of age, not 30 |
+| P011 | Warn about private details at the moment of a push, by looking at exactly what is pushed | open |  | 2026-12-27T09:56:46+01:00 | 2026-12-27T09:56:46+01:00 |  |

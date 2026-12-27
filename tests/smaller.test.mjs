@@ -1,4 +1,4 @@
-// Release 0.6: short reports, small fixes, small decisions by the agent, history left alone, private things named.
+// Release 0.6: short reports, small fixes, small decisions by the agent, history left alone.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -134,33 +134,6 @@ test('paths are checked in open work and current decisions, and once at the fini
   assert.deepEqual(T.check(dir).problems, []);
 });
 
-test('privacy: new lines of a public record are named, old ones and private repositories are not', () => {
-  const p = setup();
-  const dir = path.join(p.shop, 'documentation');
-  const origin = path.join(p.top, 'origin.git');
-  try {
-    T.fix(dir, 'old: /Users/ana/x and shop-bots · ok');
-    git(p.shop, 'add', '-A'); git(p.shop, 'commit', '-qm', 'old'); git(p.top, 'init', '-q', '--bare', origin);
-    git(p.shop, 'remote', 'add', 'origin', origin); git(p.shop, 'push', '-q', 'origin', 'main'); 
-    process.env.DOCDD_VISIBILITY = 'public';
-    assert.deepEqual(T.privacy(dir), []);
-    T.fix(dir, 'in /Users/ana/y for ana@shop.no at 10.0.0.7 · ok'); tick(); T.fix(dir, 'like shop-bots · ok'); T.fix(dir, 'the shop itself, run by user@example.com · ok');
-    let found = T.privacy(dir);
-    assert.equal(found.length, 2, found.join('\n'));
-    assert.match(found[0], /^documentation\/fixes\/\S+\.md:1 holds a home folder and an e-mail address and an address in a private network; this repository is public/);
-    assert.match(found[1], /the name of another project, shop-bots/);
-    git(p.shop, 'add', '-A'); git(p.shop, 'commit', '-qm', 'new');
-    assert.equal(T.privacy(dir).length, 2, 'committed, not pushed');
-    const r = cli(p.shop, 'check');
-    assert.equal(r.status, 0, 'a warning, not a failure'); assert.match(r.stdout, /PASS\n\(documentation\/fixes\//);
-    process.env.DOCDD_VISIBILITY = 'private';
-    assert.deepEqual(T.privacy(dir), []);
-    T.create(dir, 'decision', `key ${'ghp'}_${'a1B2'.repeat(9)}`);
-    found = T.privacy(dir);
-    assert.ok(found.length && found.every((x) => /decisions\/D001.*password or key/.test(x)), 'keys in every repository, in files not added yet too');
-  } finally { delete process.env.DOCDD_VISIBILITY; process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json'); }
-});
-
 test('every decision of the agent is shown in one report: also after a merge, and when a report is written again', () => {
   const { dir } = fresh();
   const section = (f) => read(f).match(/## Decided by the agent[^\n]*\n([\s\S]*?)\n\n/)[1];
@@ -188,53 +161,6 @@ test('comment marks in fixes and steps hide nothing; renumber looks into the fix
   assert.match(T.status(dir), /small fixes: 3, the latest: .*removed a stray --> · ok/);
   const f = decision(dir, 'Mine'); fs.writeFileSync(f.replace('mine', 'theirs'), read(f));
   assert.ok(T.renumber(dir, 'D001-theirs.md').mentions.some((x) => x.startsWith('fixes/')));
-});
-
-test('privacy: what a commit still holds is named after it was edited out; an unknown visibility is said', () => {
-  const p = setup();
-  const dir = path.join(p.shop, 'documentation');
-  const commit = (m) => { git(p.shop, 'add', '-A'); git(p.shop, 'commit', '-qm', m); };
-  try {
-    commit('base'); git(p.top, 'init', '-q', '--bare', 'o.git'); git(p.shop, 'remote', 'add', 'origin', path.join(p.top, 'o.git')); git(p.shop, 'push', '-q', 'origin', 'main');
-    const key = `${'ghp'}_${'a1B2'.repeat(9)}`;
-    T.fix(dir, `key ${key} and /Users/ana/x · ok`); commit('oops');
-    const f = fixFiles(dir)[0]; fs.writeFileSync(f, read(f).replace(key, '[...]').replace('/Users/ana/x', '~')); commit('out');
-    process.env.DOCDD_VISIBILITY = 'public';
-    let found = T.privacy(dir).join('\n');
-    assert.match(found, /fixes\/\S+:1 in commit \w+, changed since, holds what looks like a password or key; rewrite that commit/);
-    assert.match(found, /in commit \w+, changed since, holds a home folder; this repository is public; rewrite/);
-    process.env.DOCDD_VISIBILITY = 'unknown';
-    T.fix(dir, '++ as in Shop market · ok');
-    found = T.privacy(dir).join('\n');
-    assert.match(found, /the name of another project, shop-market; whether this repository is public could not be found out/);
-    commit('all'); git(p.shop, 'push', '-q', 'origin', 'main');
-    assert.deepEqual(T.privacy(dir), [], 'pushed: nothing new');
-  } finally { delete process.env.DOCDD_VISIBILITY; process.env.DOCDD_LINKS = path.join(os.tmpdir(), 'no-linked-projects.json'); }
-});
-
-test('privacy: the repository pushed to is the one asked about, by any address; no answer is not "private"', () => {
-  const { root, dir } = fresh();
-  const bin = path.join(root, '..', `bin-${path.basename(root)}`); fs.mkdirSync(bin);
-  const tool = (name, code) => { fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${code}\n`); fs.chmodSync(path.join(bin, name), 0o755); };
-  tool('gh', 'echo "$3" >> "$ASKED"; case "$3" in github.com/me/pub) echo PUBLIC;; github.com/me/priv) echo PRIVATE;; *) exit 1;; esac');
-  tool('ssh', 'case "$2" in work) echo "hostname github.com";; *) echo "hostname $2";; esac');
-  const asked = path.join(bin, 'asked');
-  git(root, 'init', '-q', '-b', 'main'); git(root, 'remote', 'add', 'upstream', 'https://github.com/other/pub.git'); git(root, 'remote', 'add', 'origin', 'x');
-  T.fix(dir, 'in /Users/ana/x · ok');
-  const old = process.env.PATH;
-  const says = (url) => {
-    git(root, 'remote', 'set-url', 'origin', url);
-    const r = spawnSync('node', [SCRIPT, 'check'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${old}`, ASKED: asked } });
-    assert.equal(r.status, 0, r.stderr);
-    return /repository is public\)/.test(r.stdout) ? 'public' : /could not be found out/.test(r.stdout) ? 'unknown' : 'silent';
-  };
-  for (const url of ['https://github.com/me/pub.git', 'https://token@github.com/me/pub', 'git@github.com:me/pub.git', 'work:me/pub.git', 'ssh://git@github.com:22/me/pub.git']) assert.equal(says(url), 'public', url);
-  assert.equal(read(asked).trim().split('\n').length, 1, 'remembered');
-  assert.equal(says('https://github.com/me/priv.git'), 'silent');
-  assert.equal(says('https://github.com/me/nobody.git'), 'unknown');
-  assert.equal(says('https://gitlab.com/me/pub.git'), 'unknown');
-  assert.equal(says('/some/folder.git'), 'silent');
-  assert.doesNotMatch(read(asked), /other/);
 });
 
 test('a fix corrected on one branch stays corrected after a merge, and the latest is the latest by time', () => {
@@ -303,39 +229,20 @@ test('a step may name a file that is gone by the end; evidence may when it says 
   T.finishIteration(dir, 'I001');
 });
 
-test('privacy: merges, settings for diffs, other files, a record with its own repository and another remote hide nothing', () => {
-  const { root, dir } = fresh();
-  const key = `${'ghp'}_${'a1B2'.repeat(9)}`;
-  const commit = (m = 'x') => { git(root, 'add', '-A'); git(root, 'commit', '-qm', m); };
-  const found = () => T.privacy(dir).join('\n');
-  try {
-    process.env.DOCDD_VISIBILITY = 'public';
-    git(root, 'init', '-q', '-b', 'main');
-    fs.writeFileSync(path.join(root, '.gitattributes'), '*.md -diff\n'); commit();
-    for (const n of ['priv', 'pub']) { git(root, 'init', '-q', '--bare', `../${path.basename(root)}-${n}`); }
-    git(root, 'remote', 'add', 'origin', `../${path.basename(root)}-priv`); git(root, 'remote', 'add', 'public', `../${path.basename(root)}-pub`);
-    git(root, 'push', '-q', 'public', 'main');
-    T.fix(dir, 'in /Users/ana/x · ok'); commit(); git(root, 'push', '-q', 'origin', 'main');
-    assert.equal(found(), '', 'already on origin');
-    git(root, 'config', 'remote.pushDefault', 'public');
-    assert.match(found(), /home folder/, 'but not where the push goes');
-    git(root, 'push', '-q', 'public', 'main'); assert.equal(found(), '');
-    fs.writeFileSync(path.join(dir, 'notes.txt'), 'log of ana@shop.no\n');
-    assert.match(found(), /notes\.txt:1 holds an e-mail address/); fs.rmSync(path.join(dir, 'notes.txt'));
-    git(root, 'checkout', '-qb', 'b'); T.fix(dir, 'b · ok'); commit(); git(root, 'checkout', '-q', 'main'); T.fix(dir, 'm · ok'); commit();
-    git(root, 'merge', '-q', '--no-commit', '--no-ff', 'b'); tick(); T.fix(dir, `key ${key} · ok`); commit('merge');
-    const f = fixFiles(dir).find((x) => read(x).includes(key)); fs.writeFileSync(f, read(f).replace(key, '[...]')); commit();
-    assert.equal(T.privacy(dir).length, 1, found()); assert.match(found(), /in commit \w+, changed since, holds what looks like a password/);
-    const own = fresh(); git(own.dir, 'init', '-q', '-b', 'main'); T.fix(own.dir, `key ${key} · ok`);
-    assert.match(T.privacy(own.dir).join(), /documentation\/fixes\/\S+ holds what looks like a password/);
-  } finally { delete process.env.DOCDD_VISIBILITY; }
+test('the agent cannot replace a decision of the human through another one either', () => {
+  const { dir } = fresh();
+  for (const t of ['Old', 'Between', 'New']) decision(dir, t);
+  T.decide(dir, 'D001', 'accepted', 'Owner', 'yes'); T.decideByAgent(dir, 'D003', 'small'); T.supersede(dir, 'D002', 'D003');
+  assert.throws(() => T.supersede(dir, 'D001', 'D002'), /human's decision[\s\S]*decide D003/);
+  T.decide(dir, 'D003', 'accepted', 'Owner', 'fine'); T.supersede(dir, 'D001', 'D002');
+  assert.deepEqual(T.check(dir).problems, []);
 });
 
-test('privacy: of several places a push goes to, the most open one counts', () => {
-  const { root, dir } = fresh();
-  git(root, 'init', '-q', '-b', 'main'); git(root, 'remote', 'add', 'origin', '/some/folder.git');
-  T.fix(dir, 'in /Users/ana/x · ok');
-  assert.deepEqual(T.privacy(dir), []);
-  git(root, 'remote', 'set-url', '--add', '--push', 'origin', '/some/folder.git'); git(root, 'remote', 'set-url', '--add', '--push', 'origin', 'https://gitlab.com/me/pub.git');
-  assert.match(T.privacy(dir).join(), /could not be found out/);
+test('a comment block between steps is no step, as before', () => {
+  const { dir } = fresh();
+  const f = iteration(dir, 'One'); put(f, { Steps: '' });
+  T.step(dir, 'I001', 'names <!-- a mark · ok');
+  fs.writeFileSync(f, read(f).replace(/(a mark · ok\n)/, '$1<!-- later:\n- not done yet\n-->\n'));
+  T.step(dir, 'I001', 'second · ok');
+  assert.deepEqual(T.check(dir).problems, []); assert.equal(T.metrics(dir).steps_recorded_live, 2);
 });
