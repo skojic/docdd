@@ -6,8 +6,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { groupOf, projectName, checkouts, onBranch } from './links.mjs';
+import { groupOf, projectName, checkouts, onBranch, git } from './links.mjs';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATES = path.join(SKILL_DIR, 'assets', 'templates');
@@ -78,9 +79,13 @@ function setFrontmatter(text, updates) {
 function replaceSection(text, name, content) {
   const re = new RegExp(`(^## ${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\n)([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm');
   if (!re.test(text)) return text.trimEnd() + `\n\n## ${name}\n${content}\n`;
-  return text.replace(re, `$1${content}\n\n`);
+  return text.replace(re, (_, heading) => `${heading}${content}\n\n`); // a function, so that $1 or $& in a quote stays as written
 }
-const quote = (s) => s.split('\n').map((l) => `> ${l}`).join('\n');
+const oneLine = (s) => String(s).trim().replace(/\s*[\r\n]+\s*/g, ' '); // a line break would end a heading, a step or a frontmatter value
+const blank = (s) => typeof s !== 'string' || !s.trim();
+// The words quoted in a section, without the marks; '' when there are none.
+const quoted = (section) => (section || '').split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, '')).join('\n').trim();
+const quote = (s) => s.split(/\r\n|\r|\n/).map((l) => `> ${l}`).join('\n');
 export const slugify = (s) => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'untitled';
 
 // ---------- record identity (schema marker) ----------
@@ -105,21 +110,62 @@ const underNewRules = (info, d) => info.schema >= 2 && info.since && Date.parse(
 const RISK_COLUMNS = ['ID', 'Risk', 'Likelihood', 'Impact', 'Owner', 'Status', 'Opened', 'Updated', 'Mitigation / note'];
 const PROPOSAL_COLUMNS = ['ID', 'Proposal', 'Status', 'From', 'Opened', 'Updated', 'Note'];
 const CODEMAP_COLUMNS = ['Path', 'Purpose', 'Decisions', 'Tests', 'Last iteration'];
-const cell = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+const cell = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\s*[\r\n]+\s*/g, ' ').trim();
 const splitRow = (line) => line.replace(/\\\|/g, '\u0000').split('|').slice(1, -1).map((c) => c.replace(/\u0000/g, '|').trim());
-function parseTable(text, rowTest, columns) {
-  const rows = [];
-  for (const line of text.split('\n')) {
-    if (!rowTest.test(line)) continue;
+// risks.md and proposals.md hold one register each: the first table with exactly these columns. Only that table is
+// read and rewritten; every other line of the file stays as it is. Nothing is guessed: what does not fit is named.
+const REGISTERS = { R: { file: 'risks.md', columns: RISK_COLUMNS }, P: { file: 'proposals.md', columns: PROPOSAL_COLUMNS } };
+const rowId = (line, letter) => (line.match(new RegExp(`^\\|\\s*(${letter}\\d{3,})\\s*\\|`)) || [])[1];
+const isRule = (line) => /^\|[\s|:-]+\|\s*$/.test(line);
+//   rows      the register's rows; from, to: its lines in the file (from is -1 when there is no register)
+//   ids       every id in it, those of broken rows too
+//   broken    why it cannot be rewritten without losing something; strays: rows with such an id outside it
+export function readRegister(text, letter) {
+  const { columns } = REGISTERS[letter];
+  const lines = text.split('\n');
+  const from = lines.findIndex((l) => l.startsWith('|') && splitRow(l).join('|') === columns.join('|'));
+  let to = from;
+  while (from >= 0 && to < lines.length && lines[to].startsWith('|')) to++;
+  const rows = [], broken = [], strays = [];
+  lines.forEach((line, n) => {
+    const id = rowId(line, letter);
+    if (/^(?:<{7}|>{7})(?: |$)/.test(line)) broken.push(`line ${n + 1} is a merge conflict mark; keep both rows and remove the marks`);
+    if (n < from || n >= to) { if (id) strays.push({ id, line: n + 1 }); return; }
+    if (n === from || (n === from + 1 && isRule(line))) return;
     const cells = splitRow(line);
-    const row = {};
-    columns.forEach((c, i) => (row[c] = cells[i] ?? ''));
-    rows.push(row);
-  }
-  return rows;
+    if (!id) broken.push(`line ${n + 1} has no id (${letter}001)`);
+    else if (!/(?<!\\)\|\s*$/.test(line.slice(1))) broken.push(`line ${n + 1} does not end with "|"`);
+    else if (cells.length > columns.length) broken.push(`line ${n + 1} has ${cells.length} cells for ${columns.length} columns (write a "|" inside a cell as "\\|")`);
+    else rows.push(Object.fromEntries(columns.map((c, i) => [c, cells[i] ?? ''])));
+  });
+  // R2025 in another table is an ordinary word until the register itself has reached R999.
+  const ids = lines.slice(Math.max(from, 0), Math.max(to, 0)).map((l) => rowId(l, letter)).filter(Boolean);
+  const reached = [...ids, ...strays.map((x) => x.id)].includes(`${letter}999`) || ids.some((id) => id.length > 4);
+  const outside = strays.filter((x) => x.id.length === 4 || reached);
+  if (from < 0 && outside.length) broken.push(`no table with the columns ${columns.join(', ')}`);
+  return { rows, broken, strays: outside, ids, from, to };
 }
-export const parseRisks = (text) => parseTable(text, /^\|\s*R\d{3}\s*\|/, RISK_COLUMNS);
-export const parseProposals = (text) => parseTable(text, /^\|\s*P\d{3}\s*\|/, PROPOSAL_COLUMNS);
+export const parseRisks = (text) => readRegister(text, 'R').rows;
+export const parseProposals = (text) => readRegister(text, 'P').rows;
+// What a register holds that was not read, in words; [] when all is well.
+const unread = (dir, letter) => {
+  const { file } = REGISTERS[letter];
+  const { broken, strays } = readRegister(readIf(path.join(dir, file)), letter);
+  return [...broken, ...strays.map((x) => `line ${x.line}: ${x.id} lies outside the table and is not read; move the row into the table, or begin it with something else`)].map((what) => ({ file, what }));
+};
+function openRegister(dir, letter) {
+  const file = path.join(dir, REGISTERS[letter].file);
+  const register = readRegister(readIf(file), letter);
+  if (register.broken.length) throw new Error(`${file} is left as it is, since a change would lose something: ${register.broken.join('; ')}`);
+  return { ...register, file };
+}
+// The one row with this id.
+function rowOf({ rows, strays, file }, id) {
+  const found = rows.filter((r) => r.ID === id);
+  if (found.length > 1) throw new Error(`${id} is used twice in ${file}; first: renumber ${id}`);
+  if (!found.length) throw new Error(`${id} not found${strays.some((x) => x.id === id) ? ` in the table of ${file}; line ${strays.find((x) => x.id === id).line} lies outside it` : ''}`);
+  return found[0];
+}
 export function parseCodeMap(text) {
   const rows = [];
   let header = false;
@@ -135,15 +181,13 @@ export function parseCodeMap(text) {
   }
   return rows;
 }
-function writeTable(file, columns, rows) {
+function writeRegister(file, letter, rows) {
+  const { columns } = REGISTERS[letter];
   const text = fs.readFileSync(file, 'utf8');
-  const table = [`| ${columns.join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`, ...rows.map((r) => `| ${columns.map((c) => cell(r[c])).join(' | ')} |`)].join('\n');
-  const start = text.indexOf('| ID |');
-  const before = start >= 0 ? text.slice(0, start) : text.trimEnd() + '\n\n';
-  const afterLines = start >= 0 ? text.slice(start).split('\n') : [];
-  let i = 0;
-  while (i < afterLines.length && afterLines[i].startsWith('|')) i++;
-  fs.writeFileSync(file, before + table + '\n' + afterLines.slice(i).join('\n'));
+  const { from, to } = readRegister(text, letter);
+  const table = [`| ${columns.join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`, ...rows.map((r) => `| ${columns.map((c) => cell(r[c])).join(' | ')} |`)];
+  const lines = text.split('\n');
+  fs.writeFileSync(file, from < 0 ? `${text.trimEnd()}\n\n${table.join('\n')}\n` : [...lines.slice(0, from), ...table, ...lines.slice(to)].join('\n'));
 }
 const readIf = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
 
@@ -177,7 +221,7 @@ export function findMarkers(root, dir) {
     const buf = fs.readFileSync(file);
     if (buf.subarray(0, 1000).includes(0)) return;
     const lines = buf.toString('utf8').split('\n');
-    lines.forEach((l, i) => { for (const m of l.matchAll(/\bdecision:\s*(D\d{3})\b/g)) found.push({ file: path.relative(root, file), line: i + 1, id: m[1] }); });
+    lines.forEach((l, i) => { for (const m of l.matchAll(/\bdecision:\s*(D\d{3,})\b/g)) found.push({ file: path.relative(root, file), line: i + 1, id: m[1] }); });
   });
   return found;
 }
@@ -202,30 +246,53 @@ function affectsPaths(section) {
 }
 
 // ---------- loading ----------
+// "I012-2026-...md" → I012. Ids have at least three digits: I999 is followed by I1000.
+const idOf = (name) => (name.match(/^[A-Z]\d{3,}(?!\d)/) || [''])[0];
+const idNumber = (name) => Number(idOf(name).slice(1));
 function listKind(dir, kind) {
   const [sub, prefix] = KINDS[kind];
   const d = path.join(dir, sub);
   if (!fs.existsSync(d)) return [];
-  return fs.readdirSync(d).filter((f) => f.endsWith('.md') && f.startsWith(prefix)).sort().map((f) => {
+  return fs.readdirSync(d).filter((f) => f.endsWith('.md') && f.startsWith(prefix)).sort((a, b) => idNumber(a) - idNumber(b) || (a < b ? -1 : 1)).map((f) => {
     const file = path.join(d, f);
     const text = fs.readFileSync(file, 'utf8');
     return { file, name: f, text, ...parseDoc(text) };
   });
 }
-function nextId(dir, kind) {
-  const prefix = KINDS[kind][1];
-  const max = listKind(dir, kind).reduce((m, d) => Math.max(m, Number((d.name.match(/^[A-Z](\d{3})/) || [])[1] || 0)), 0);
-  return prefix + String(max + 1).padStart(3, '0');
+// The next free id. Looks at every checkout and every branch not merged here, so that two worktrees do not
+// take the same one. A branch on another machine that was not fetched is unknown; `renumber` repairs that.
+function nextId(dir, letter) {
+  const root = path.dirname(path.resolve(dir));
+  const record = path.basename(path.resolve(dir));
+  const kind = Object.keys(KINDS).find((k) => KINDS[k][1] === letter);
+  const table = REGISTERS[letter]?.file;
+  const used = [], seen = []; // seen: found by its look only, so a long one counts only after 999
+  for (const d of new Set([path.resolve(dir), ...checkouts(root).map((c) => path.join(c, record))])) {
+    if (kind) { used.push(...listKind(d, kind).map((x) => idOf(x.name))); continue; }
+    const { ids, strays } = readRegister(readIf(path.join(d, table)), letter);
+    used.push(...ids); seen.push(...strays.map((x) => x.id));
+  }
+  const refs = (git(root, 'for-each-ref', '--format=%(refname)', '--no-merged=HEAD', 'refs/heads', 'refs/remotes') || '').split('\n').filter(Boolean);
+  if (refs.length) {
+    const pattern = kind ? `^id: *${letter}[0-9]{3,}` : `^[|] *${letter}[0-9]{3,} *[|]`;
+    const found = git(root, 'grep', '-ohE', '--no-color', pattern, ...refs, '--', `${record}/${kind ? KINDS[kind][0] : table}`) || '';
+    seen.push(...found.match(new RegExp(`${letter}\\d{3,}`, 'g')) || []);
+  }
+  const long = [...used, ...seen].some((id) => id === `${letter}999`) || used.some((id) => id.length > 4);
+  used.push(...seen.filter((id) => long || id.length === 4));
+  return letter + String(used.reduce((m, id) => Math.max(m, Number(id.slice(1))), 0) + 1).padStart(3, '0');
 }
 function findById(dir, id) {
-  const kind = Object.keys(KINDS).find((k) => KINDS[k][1] === id[0]);
-  return kind ? listKind(dir, kind).find((d) => d.name.startsWith(id)) : undefined;
+  const kind = Object.keys(KINDS).find((k) => KINDS[k][1] === id?.[0]);
+  const found = kind ? listKind(dir, kind).filter((d) => idOf(d.name) === id) : [];
+  if (found.length > 1) throw new Error(`${id} is used by ${found.map((d) => d.name).join(' and ')}; give one a new id first: renumber <file name>`);
+  return found[0];
 }
 export function parsePoints(section) {
   const points = [];
   let cur = null;
   for (const line of (section || '').replace(/<!--[\s\S]*?-->/g, '').split('\n')) {
-    const h = line.match(/^### (C\d{3}-\d+)\s*·?\s*(.*)$/);
+    const h = line.match(/^### (C\d{3,}-\d+)\s*·?\s*(.*)$/);
     if (h) { cur = { id: h[1], claim: h[2].trim(), fields: {}, raw: '' }; points.push(cur); continue; }
     if (!cur) continue;
     cur.raw += line + '\n';
@@ -270,15 +337,16 @@ export function upgrade(dir) {
 
 export function create(dir, kind, title, { parallel = false } = {}) {
   if (!KINDS[kind]) throw new Error(`unknown kind "${kind}" (iteration, decision, challenge)`);
-  if (!title) throw new Error('a title is required');
+  if (!title?.trim()) throw new Error('a title is required');
+  title = oneLine(title);
   const open = kind === 'iteration' ? listKind(dir, 'iteration').filter((d) => d.fm.status === 'in-progress') : [];
   if (open.length && !parallel) throw new Error(`${open.map((d) => d.fm.id).join(', ')} is still in progress; finish it first, or pass --parallel if it is another session's work running alongside yours`);
-  const id = nextId(dir, kind);
+  const id = nextId(dir, KINDS[kind][1]);
   const ts = now();
   const [sub] = KINDS[kind];
   const dated = kind === 'decision' ? '' : `-${day(ts)}`;
   const file = path.join(dir, sub, `${id}${dated}-${slugify(title)}.md`);
-  let text = template(`${kind}.md`).replaceAll('{{id}}', id).replaceAll('{{title}}', title).replaceAll('{{ts}}', ts);
+  let text = template(`${kind}.md`).replaceAll('{{id}}', id).replaceAll('{{ts}}', ts).replaceAll('{{title}}', () => title);
   // A parallel iteration names the ones it runs alongside, so check, status and report can tell them apart.
   if (open.length) text = setFrontmatter(text, { parallel_with: open.map((d) => d.fm.id).join(', ') });
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -327,7 +395,7 @@ export function codemap(dir, { top = false } = {}) {
     if (rows.length > MAX_ROWS_PER_TOP) rows = sourceDirs(p);
     paths.push(...rows);
   }
-  fs.writeFileSync(file, template('code-map.md').replace('{{rows}}', paths.map((x) => `| \`${x}\` |  |  |  |  |`).join('\n')));
+  fs.writeFileSync(file, template('code-map.md').replace('{{rows}}', () => paths.map((x) => `| \`${x}\` |  |  |  |  |`).join('\n')));
   return file;
 }
 
@@ -336,29 +404,45 @@ export function openIterations(dir) {
 }
 
 export function step(dir, id, what) {
-  if (!what) throw new Error('describe the step: what was done · result');
+  if (blank(what)) throw new Error('describe the step: what was done · result');
   const doc = findById(dir, id);
   if (!doc) throw new Error(`${id} not found`);
   if (doc.fm.status === 'done') throw new Error(`${id} is done; record new work in a new iteration`);
-  const current = stripComments(doc.sections['Steps']);
-  const line = `- ${now()} · ${what}`;
+  const current = (doc.sections['Steps'] || '').replace(/^\s*<!--[\s\S]*?-->/, '').trim(); // only the template's hint goes; a step may name a comment
+  const line = `- ${now()} · ${oneLine(what)}`;
   fs.writeFileSync(doc.file, replaceSection(doc.text, 'Steps', current ? `${current}\n${line}` : line));
   return line;
 }
 
+// What a finished iteration still lacks.
+const sectionProblems = (doc) => ITERATION_SECTIONS.flatMap((s) => {
+  const c = stripComments(doc.sections[s]);
+  if (!c) return [`section "${s}" is empty; write it, or "none: <reason>"`];
+  return /^none\.?$/i.test(c) ? [`section "${s}" says "none" without a reason`] : [];
+});
 export function finishIteration(dir, id) {
   const doc = findById(dir, id);
   if (!doc) throw new Error(`${id} not found`);
+  if (doc.fm.status === 'done' && ISO.test(doc.fm.finished || '')) throw new Error(`${id} is already done, finished ${doc.fm.finished}`);
+  const unwritten = sectionProblems(doc);
+  if (unwritten.length) throw new Error(`${id} cannot be finished yet:\n${unwritten.map((p) => '- ' + p).join('\n')}`);
   fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'done', finished: now() }));
   return doc.file;
 }
 
 export function decide(dir, id, status, by, words, { after = false } = {}) {
   if (!['accepted', 'rejected'].includes(status)) throw new Error('status must be accepted or rejected');
-  if (!by || !words || words === true || by === true) throw new Error('--by and --quote are required: the human and their own words');
+  if (blank(by) || blank(words)) throw new Error('--by and --quote are required: the human and their own words');
+  by = oneLine(by);
   const doc = findById(dir, id);
   if (!doc) throw new Error(`${id} not found`);
-  const ts = now();
+  // Words once recorded stay. A status set by hand, without them or without a time, is completed here.
+  const said = quoted(doc.sections['Human decision']);
+  const dated = ISO.test(doc.fm.decided || '');
+  if (doc.fm.status === 'superseded' || (doc.fm.status !== 'proposed' && said && dated && doc.fm.decided_by)) throw new Error(`${id} is already ${doc.fm.status}; its words stay. Write a new decision, then: supersede ${id} <new id>`);
+  const other = said && (said !== quoted(quote(words)) || (doc.fm.decided_by && doc.fm.decided_by !== by) || (['accepted', 'rejected'].includes(doc.fm.status) && doc.fm.status !== status));
+  if (other) throw new Error(`${id} already quotes "${said}" (${doc.fm.status}${doc.fm.decided_by ? `, ${doc.fm.decided_by}` : ''}); pass the same words, name and status to complete it`);
+  const ts = dated ? doc.fm.decided : now();
   const fm = { status, decided: ts, decided_by: by };
   if (after) fm.recorded_after = 'true';
   let text = setFrontmatter(doc.text, fm);
@@ -371,15 +455,25 @@ export function decide(dir, id, status, by, words, { after = false } = {}) {
 export function supersede(dir, oldId, newId) {
   const doc = findById(dir, oldId);
   if (!doc) throw new Error(`${oldId} not found`);
-  if (!findById(dir, newId)) throw new Error(`${newId} not found`);
+  const next = findById(dir, newId);
+  if (!next) throw new Error(`${newId} not found`);
+  if (oldId === newId) throw new Error('a decision cannot supersede itself');
+  if (doc.fm.status === 'superseded' && findById(dir, doc.fm.superseded_by)) throw new Error(`${oldId} is already superseded by ${doc.fm.superseded_by}`);
+  // The replacement may have been replaced since; what counts is where that ends.
+  let last = next;
+  for (const passed = new Set(); last.fm.status === 'superseded' && !passed.has(last.fm.id); last = findById(dir, last.fm.superseded_by) || last) {
+    if (last.fm.superseded_by === oldId) throw new Error(`${oldId} replaces ${last.fm.id} already; it cannot be replaced by it too`);
+    passed.add(last.fm.id);
+  }
+  if (last.fm.status !== 'accepted') throw new Error(`${last.fm.id} is ${last.fm.status}; only an accepted decision can replace another`);
   fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'superseded', superseded_by: newId }));
   return doc.file;
 }
 
 export function answer(dir, pointId, outcome, by, words) {
   if (!OUTCOMES.includes(outcome)) throw new Error(`outcome must be one of ${OUTCOMES.join(', ')}`);
-  if (!by || !words || words === true || by === true) throw new Error('--by and --quote are required');
-  const doc = findById(dir, pointId.slice(0, 4));
+  if (blank(by) || blank(words)) throw new Error('--by and --quote are required');
+  const doc = findById(dir, pointId.split('-')[0]);
   if (!doc) throw new Error(`${pointId} not found`);
   const lines = doc.text.split('\n');
   const start = lines.findIndex((l) => l.startsWith(`### ${pointId} `) || l === `### ${pointId}`);
@@ -393,7 +487,7 @@ export function answer(dir, pointId, outcome, by, words) {
   });
   while (kept.length && kept[kept.length - 1].trim() === '') kept.pop();
   const ts = now();
-  const block = [...kept, `- Answer: (${by})`, quote(words), `- Answered: ${ts}`, `- Outcome: ${outcome}`, ''];
+  const block = [...kept, `- Answer: (${oneLine(by)})`, quote(words), `- Answered: ${ts}`, `- Outcome: ${outcome}`, ''];
   lines.splice(start + 1, end - start - 1, ...block);
   let text = lines.join('\n');
   const points = parsePoints(parseDoc(text).sections['Points']);
@@ -403,50 +497,132 @@ export function answer(dir, pointId, outcome, by, words) {
 }
 
 export function riskAdd(dir, text, { likelihood = '', impact = '', owner = '', note = '' } = {}) {
-  if (!text || text === true) throw new Error('describe the risk');
+  if (blank(text)) throw new Error('describe the risk');
   const file = path.join(dir, 'risks.md');
-  const rows = parseRisks(fs.readFileSync(file, 'utf8'));
-  const id = 'R' + String(rows.reduce((m, r) => Math.max(m, Number(r.ID.slice(1))), 0) + 1).padStart(3, '0');
+  const { rows } = openRegister(dir, 'R');
+  const id = nextId(dir, 'R');
   const ts = now();
   rows.push({ ID: id, Risk: text, Likelihood: likelihood, Impact: impact, Owner: owner, Status: 'open', Opened: ts, Updated: ts, 'Mitigation / note': note });
-  writeTable(file, RISK_COLUMNS, rows);
+  writeRegister(file, 'R', rows);
   return id;
 }
 
 export function riskSet(dir, id, status, note) {
   if (!RISK_STATUS.includes(status)) throw new Error(`status must be one of ${RISK_STATUS.join(', ')}`);
-  const file = path.join(dir, 'risks.md');
-  const rows = parseRisks(fs.readFileSync(file, 'utf8'));
-  const row = rows.find((r) => r.ID === id);
-  if (!row) throw new Error(`${id} not found`);
+  const register = openRegister(dir, 'R');
+  const row = rowOf(register, id);
   row.Status = status; row.Updated = now();
   if (note) row['Mitigation / note'] = note;
-  writeTable(file, RISK_COLUMNS, rows);
+  writeRegister(register.file, 'R', register.rows);
   return id;
 }
 
 export function proposalAdd(dir, text, { from = '', note = '' } = {}) {
-  if (!text || text === true) throw new Error('describe the proposal');
+  if (blank(text)) throw new Error('describe the proposal');
   const file = path.join(dir, 'proposals.md');
   if (!fs.existsSync(file)) fs.writeFileSync(file, template('proposals.md'));
-  const rows = parseProposals(fs.readFileSync(file, 'utf8'));
-  const id = 'P' + String(rows.reduce((m, r) => Math.max(m, Number(r.ID.slice(1))), 0) + 1).padStart(3, '0');
+  const { rows } = openRegister(dir, 'P');
+  const id = nextId(dir, 'P');
   const ts = now();
   rows.push({ ID: id, Proposal: text, Status: 'open', From: from, Opened: ts, Updated: ts, Note: note });
-  writeTable(file, PROPOSAL_COLUMNS, rows);
+  writeRegister(file, 'P', rows);
   return id;
 }
 
 export function proposalSet(dir, id, status, note) {
   if (!PROPOSAL_STATUS.includes(status)) throw new Error(`status must be one of ${PROPOSAL_STATUS.join(', ')}`);
-  const file = path.join(dir, 'proposals.md');
-  const rows = parseProposals(readIf(file));
-  const row = rows.find((r) => r.ID === id);
-  if (!row) throw new Error(`${id} not found`);
+  const register = openRegister(dir, 'P');
+  const row = rowOf(register, id);
   row.Status = status; row.Updated = now();
   if (note) row.Note = note;
-  writeTable(file, PROPOSAL_COLUMNS, rows);
+  writeRegister(register.file, 'P', register.rows);
   return id;
+}
+
+// Gives one of two items with the same id (made on two branches, then merged) the next free id. `what` is the
+// file name for an iteration, decision or challenge; for a risk or proposal the id, and the lower row moves.
+// Only the item itself is changed: which of the two a mention elsewhere means is for a reader to tell.
+export function renumber(dir, what) {
+  if (!what) throw new Error('name the file, or the id of a risk or proposal');
+  const name = path.basename(what);
+  const old = idOf(name);
+  const kind = Object.keys(KINDS).find((k) => KINDS[k][1] === old[0]);
+  let id;
+  if (kind) {
+    const twins = listKind(dir, kind).filter((d) => idOf(d.name) === old);
+    if (twins.length < 2) throw new Error(`${old} is not used twice`);
+    const doc = twins.find((d) => d.name === name);
+    if (!doc) throw new Error(`name one of the files: ${twins.map((d) => d.name).join(', ')}`);
+    id = nextId(dir, old[0]);
+    const text = setFrontmatter(doc.text, { id })
+      .replace(new RegExp(`^# ${old}(?!\\d)`, 'm'), `# ${id}`)
+      .replace(new RegExp(`^### ${old}-(?=\\d)`, 'gm'), `### ${id}-`)
+      .replace(/<!--[\s\S]*?-->/g, (c) => c.replace(new RegExp(`(?<![\\w:])${old}(?!\\d)`, 'g'), id)); // the template's hints name the item
+    const file = path.join(path.dirname(doc.file), id + name.slice(old.length));
+    fs.writeFileSync(file, text);
+    fs.unlinkSync(doc.file);
+  } else if (/^[RP]/.test(old)) {
+    const { rows, strays, file } = openRegister(dir, old[0]);
+    if (strays.length) throw new Error(`${file}: ${strays.map((x) => `${x.id} in line ${x.line}`).join(', ')} outside the table; move into it what belongs there first`);
+    const twins = rows.filter((r) => r.ID === old);
+    if (twins.length < 2) throw new Error(`${old} is not used twice`);
+    id = nextId(dir, old[0]);
+    twins.at(-1).ID = id;
+    writeRegister(file, old[0], rows);
+  } else throw new Error(`"${what}" is not an iteration, decision, challenge, risk or proposal`);
+  // The two items' own names are no mentions: their id line and headings, or their rows in the register.
+  const mentions = [];
+  const mention = new RegExp(`(?<![\\w:])${old}(?!\\d)`);
+  const heading = new RegExp(`^(?:id:|# ${old}(?!\\d)|### ${old}-\\d)`);
+  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md'].map((f) => path.join(dir, f))];
+  for (const f of files) {
+    const isItem = !!kind && idOf(path.basename(f)) === old || path.basename(f).startsWith(`${id}-`);
+    const isRegister = !kind && path.basename(f) === REGISTERS[old[0]].file;
+    readIf(f).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, '')).split('\n').forEach((l, i) => {
+      const own = (isItem && heading.test(l)) || (isRegister && rowId(l, old[0]) === old && !mention.test(l.replace(old, '')));
+      if (mention.test(l) && !own) mentions.push(`${path.relative(dir, f)}:${i + 1}`);
+    });
+  }
+  if (kind === 'decision') for (const m of findMarkers(path.dirname(path.resolve(dir)), dir)) if (m.id === old) mentions.push(`${m.file}:${m.line} (code marker)`);
+  return { id, old, mentions };
+}
+
+// ---------- one writer at a time ----------
+// Every writing command reads a file and writes it back; two at once would lose one of the changes or take the
+// same id. The lock is shared by all worktrees of a repository. It is a help, never an obstacle: when it cannot be
+// had, the command warns and goes on. One older than `stale` was left behind and is removed; waiting takes longer than
+// that, so a killed command does not make the next ones write together.
+export const LOCK = { wait: 12e3, stale: 10e3 };
+export function locked(dir, work, { wait = LOCK.wait, stale = LOCK.stale } = {}) {
+  const release = takeLock(dir, wait, stale);
+  try { return work(); } finally { release(); }
+}
+function takeLock(dir, wait, stale) {
+  const free = (why) => { console.error(`docdd: writing without a lock (${why}); do not write to this record from two places at once`); return () => {}; };
+  const root = path.dirname(path.resolve(dir));
+  const common = fs.existsSync(root) && git(root, 'rev-parse', '--git-common-dir')?.trim();
+  const place = [common && path.resolve(root, common), path.resolve(dir), root].find((p) => { try { fs.accessSync(p, fs.constants.W_OK); return true; } catch { return false; } });
+  if (!place) return () => {}; // nothing here can be written; the command itself says why
+  const lock = path.join(place, common && place === path.resolve(root, common) ? 'docdd.lock' : '.docdd.lock');
+  const mine = randomUUID();
+  const holder = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
+  const old = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs > stale; } catch { return false; } };
+  const make = (f) => { try { fs.writeFileSync(f, mine, { flag: 'wx' }); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } };
+  const drop = (f) => fs.rmSync(f, { force: true });
+  try {
+    for (const end = Date.now() + wait; !make(lock);) {
+      const left = holder(lock);
+      if (left !== null && old(lock)) {
+        // Only the one that makes the file named after this very lock may remove it, and only while it is there: same
+        // words and still old, since a new lock is empty for a moment.
+        const claim = `${lock}.${left.replace(/[^\w-]/g, '').slice(0, 40)}.old`;
+        if (make(claim)) { if (holder(lock) === left && old(lock)) drop(lock); drop(claim); } else if (old(claim)) drop(claim);
+      }
+      if (Date.now() > end) return free(`${lock} is in use`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  } catch (e) { return free(e.message); }
+  return () => { try { if (holder(lock) === mine) drop(lock); } catch { /* removed as stale */ } };
 }
 
 // ---------- check ----------
@@ -483,7 +659,7 @@ export function check(dir, source = 'cli') {
     for (const d of all[kind]) {
       const where = `${KINDS[kind][0]}/${d.name}`;
       if (!d.hasFrontmatter) { add(where, 'no frontmatter'); continue; }
-      if (!d.fm.id || !d.name.startsWith(d.fm.id)) add(where, `id "${d.fm.id || ''}" does not match the file name`);
+      if (!d.fm.id || idOf(d.name) !== d.fm.id) add(where, `id "${d.fm.id || ''}" does not match the file name`);
       if (ids.has(d.fm.id)) add(where, `duplicate id ${d.fm.id}`);
       ids.add(d.fm.id);
       for (const k of ['started', 'finished', 'proposed', 'decided', 'opened']) {
@@ -491,11 +667,15 @@ export function check(dir, source = 'cli') {
       }
     }
   }
+  const register = (letter) => {
+    for (const { file, what } of unread(dir, letter)) add(file, what);
+    return readRegister(readIf(path.join(dir, REGISTERS[letter].file)), letter).rows;
+  };
   let risks = [];
   const riskFile = path.join(dir, 'risks.md');
   if (!fs.existsSync(riskFile)) add('risks.md', 'missing');
   else {
-    risks = parseRisks(fs.readFileSync(riskFile, 'utf8'));
+    risks = register('R');
     const seen = new Set();
     for (const r of risks) {
       const where = `risks.md ${r.ID}`;
@@ -507,7 +687,7 @@ export function check(dir, source = 'cli') {
       for (const k of ['Opened', 'Updated']) if (!ISO.test(r[k])) add(where, `${k} "${r[k]}" is not an ISO timestamp`);
     }
   }
-  const proposals = parseProposals(readIf(path.join(dir, 'proposals.md')));
+  const proposals = register('P');
   for (const p of proposals) {
     const where = `proposals.md ${p.ID}`;
     if (ids.has(p.ID)) add(where, 'duplicate id');
@@ -516,9 +696,11 @@ export function check(dir, source = 'cli') {
     if (!PROPOSAL_STATUS.includes(p.Status)) add(where, `status "${p.Status}" is not one of ${PROPOSAL_STATUS.join(', ')}`);
     for (const k of ['Opened', 'Updated']) if (!ISO.test(p[k])) add(where, `${k} "${p[k]}" is not an ISO timestamp`);
   }
+  // R2025 or P4000 is an ordinary word until the record itself has ids that long.
+  const past999 = new Set([...ids].filter((id) => id?.length > 4 || /999$/.test(id || '')).map((id) => id[0]));
   // Ids written as "project:D003" cite another project's record and are not resolved here.
   const refCheck = (where, text) => {
-    for (const m of new Set([...stripComments(text).matchAll(/(?:^|[^\w:])([DRCIP]\d{3})\b/gm)].map((x) => x[1]))) if (!ids.has(m)) add(where, `refers to ${m}, which does not exist`);
+    for (const m of new Set([...stripComments(text).matchAll(/(?:^|[^\w:])([DRCIP]\d{3,})\b/gm)].map((x) => x[1]))) if (!ids.has(m) && (m.length === 4 || past999.has(m[0]))) add(where, `refers to ${m}, which does not exist`);
   };
   for (const p of proposals) refCheck(`proposals.md ${p.ID}`, `${p.From} ${p.Note}`);
   const inProgress = all.iteration.filter((d) => d.fm.status === 'in-progress');
@@ -535,11 +717,7 @@ export function check(dir, source = 'cli') {
     if (!d.fm.started) add(where, 'no started timestamp');
     if (d.fm.status === 'done') {
       if (!d.fm.finished) add(where, 'done without a finished timestamp (use: tracking.mjs finish)');
-      for (const s of ITERATION_SECTIONS) {
-        const c = stripComments(d.sections[s]);
-        if (!c) add(where, `section "${s}" is empty; write it, or "none: <reason>"`);
-        else if (/^none\.?$/i.test(c)) add(where, `section "${s}" says "none" without a reason`);
-      }
+      for (const p of sectionProblems(d)) add(where, p);
     }
     for (const l of stripComments(d.sections['Steps']).split('\n').filter((l) => l.startsWith('- '))) {
       const ts = l.slice(2).split(' · ')[0].trim();
@@ -562,7 +740,7 @@ export function check(dir, source = 'cli') {
     if (decided) {
       if (!ISO.test(d.fm.decided || '')) add(where, `${d.fm.status} without a decided timestamp (use: tracking.mjs decide)`);
       if (!d.fm.decided_by) add(where, `${d.fm.status} without decided_by`);
-      if (!/^>\s*\S/m.test(d.sections['Human decision'] || '')) add(where, `${d.fm.status} without the human's words quoted under "Human decision"`);
+      if (!/^>[ \t]*\S/m.test(d.sections['Human decision'] || '')) add(where, `${d.fm.status} without the human's words quoted under "Human decision"`);
     }
     if (d.fm.status === 'superseded' && !ids.has(d.fm.superseded_by)) add(where, `superseded_by "${d.fm.superseded_by || ''}" does not exist`);
     refCheck(where, d.body);
@@ -587,7 +765,7 @@ export function check(dir, source = 'cli') {
     for (const p of points) {
       for (const f of ['Reasoning', 'Evidence', 'Question']) if (!p.fields[f]) add(`${where} ${p.id}`, `no ${f}`);
       if (p.fields.Answer !== undefined || p.fields.Outcome) {
-        if (!/^>\s*\S/m.test(p.fields.Answer || '')) add(`${where} ${p.id}`, 'answer is not the human\'s words in a > quote');
+        if (!/^>[ \t]*\S/m.test(p.fields.Answer || '')) add(`${where} ${p.id}`, 'answer is not the human\'s words in a > quote');
         if (!ISO.test(p.fields.Answered || '')) add(`${where} ${p.id}`, 'no Answered timestamp');
         if (!OUTCOMES.includes(p.fields.Outcome)) add(`${where} ${p.id}`, `outcome "${p.fields.Outcome || ''}" is not one of ${OUTCOMES.join(', ')}`);
         if (strict && !p.fields.Recommendation) add(`${where} ${p.id}`, 'answered without a Recommendation line, so the answer cannot be mapped to an outcome');
@@ -608,7 +786,7 @@ export function check(dir, source = 'cli') {
       refCheck(where, `${r.Decisions} ${r['Last iteration']}`);
     }
   }
-  for (const m of findMarkers(root, dir)) if (!ids.has(m.id)) add(`${m.file}:${m.line}`, `code marker "decision: ${m.id}" names a decision that does not exist`);
+  for (const m of findMarkers(root, dir)) if (!ids.has(m.id) && (m.id.length === 4 || past999.has('D'))) add(`${m.file}:${m.line}`, `code marker "decision: ${m.id}" names a decision that does not exist`);
   for (const f of fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f))) {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
     if (/<!--\s*fill/.test(text)) add(f, 'has unfilled <!-- fill --> sections');
@@ -667,6 +845,7 @@ export function report(dir, { from = '' } = {}) {
   const openRisks = risks.filter((r) => r.Status === 'open');
   const unanswered = chs.flatMap((d) => parsePoints(d.sections['Points']).filter((p) => !p.fields.Outcome).map((p) => ({ ...p, file: d.name })));
   const h = health(dir);
+  const notRead = (letter) => unread(dir, letter).map(({ file, what }) => `\n- Not read, so not listed here: ${file}, ${what}`).join('');
   const out = [
     '---',
     `generated: ${ts}`,
@@ -703,9 +882,11 @@ export function report(dir, { from = '' } = {}) {
     '',
     '## Open risks',
     openRisks.length ? ['| ID | Risk | Likelihood | Impact | Owner |', '|---|---|---|---|---|', ...openRisks.map((r) => `| ${r.ID} | ${cell(r.Risk)} | ${cell(r.Likelihood)} | ${cell(r.Impact)} | ${cell(r.Owner)} |`)].join('\n') : 'None open.',
+    ...(notRead('R') ? [notRead('R')] : []),
     '',
     '## Open proposals',
     proposals.length ? ['| ID | Proposal | From | Opened |', '|---|---|---|---|', ...proposals.map((p) => `| ${p.ID} | ${cell(p.Proposal)} | ${cell(p.From || '—')} | ${p.Opened} |`)].join('\n') : 'None open.',
+    ...(notRead('P') ? [notRead('P')] : []),
     '',
     `## Bottlenecks (from ${src ? src.fm.id : '—'})`,
     sec(src, 'Bottlenecks'),
@@ -764,6 +945,7 @@ export function status(dir) {
   lines.push(`open risks: ${open.length ? open.map((r) => r.ID).join(', ') : 'none'}`);
   const props = parseProposals(readIf(path.join(dir, 'proposals.md'))).filter((p) => p.Status === 'open');
   lines.push(`open proposals: ${props.length ? props.map((p) => p.ID).join(', ') : 'none'}`);
+  for (const { file, what } of ['R', 'P'].flatMap((l) => unread(dir, l))) lines.push(`NOT READ, so not listed above: ${file}, ${what}`);
   return lines.join('\n');
 }
 
@@ -793,6 +975,7 @@ export function metrics(dir) {
     challenge_outcomes: count(points.filter((p) => p.fields.Outcome), (p) => p.fields.Outcome),
     risks: count(risks, (r) => r.Status),
     proposals: count(proposals, (p) => p.Status),
+    register_lines_not_read: unread(dir, 'R').length + unread(dir, 'P').length,
     check_runs: log.length,
     check_runs_failed: log.filter((l) => !l.pass).length,
     problems_caught: log.reduce((n, l) => n + l.problems.length, 0),
@@ -848,9 +1031,13 @@ const USAGE = `usage: node tracking.mjs <command> [--dir documentation]
   proposal set P00N open|adopted|done|rejected [--note N]
   report [--from I00N]                  write state-report-<date>-<hhmm>.md; its iteration sections come from
                                         I00N (default: the latest finished iteration)
+  renumber <file name>|R00N|P00N        two items got the same id on two branches: give this one (of two rows, the
+                                        lower) the next free id, and list where the old id is mentioned
   check                                 exit 0 pass, 1 fail (problems listed), 2 cannot evaluate
   metrics                               counts for measuring the record (JSON)
 Values may also be written --quote=<text>.`;
+
+const WRITES = new Set(['init', 'upgrade', 'new', 'step', 'finish', 'decide', 'supersede', 'answer', 'risk', 'proposal', 'renumber', 'report']);
 
 const isMain = () => { try { return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]); } catch { return false; } };
 if (process.argv[1] && isMain()) {
@@ -858,7 +1045,7 @@ if (process.argv[1] && isMain()) {
     const { pos, opt } = parseArgs(process.argv.slice(2));
     const dir = path.resolve(opt.dir || 'documentation');
     const [cmd, a, b, c] = pos;
-    switch (cmd) {
+    const run = () => { switch (cmd) {
       case 'now': console.log(now()); break;
       case 'init': { const made = init(dir); console.log(made.length ? made.map((f) => 'created ' + f).join('\n') : `${dir} already initialised`); break; }
       case 'upgrade': console.log(upgrade(dir)); break;
@@ -879,6 +1066,12 @@ if (process.argv[1] && isMain()) {
         else if (a === 'set') console.log(proposalSet(dir, b, c, opt.note));
         else throw new Error('proposal add|set');
         break;
+      case 'renumber': {
+        const { id, old, mentions } = renumber(dir, a);
+        console.log(`${old} → ${id}`);
+        if (mentions.length) console.log(`${old} is still mentioned here; change those that mean ${id}:\n${mentions.map((m) => '- ' + m).join('\n')}`);
+        break;
+      }
       case 'report': console.log(report(dir, { from: opt.from || '' })); break;
       case 'check': {
         const r = check(dir);
@@ -889,7 +1082,8 @@ if (process.argv[1] && isMain()) {
       }
       case 'metrics': console.log(JSON.stringify(metrics(dir), null, 2)); break;
       default: console.log(USAGE); process.exit(cmd ? 2 : 0);
-    }
+    } };
+    if (WRITES.has(cmd)) locked(dir, run); else run();
   } catch (e) {
     console.error('error: ' + e.message);
     process.exit(2);

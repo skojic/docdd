@@ -4,7 +4,7 @@ description: Documentation-driven development. Keeps a project's build record in
 license: MIT. Copyright (c) 2026 Srdjan Kojic. See LICENSE.
 compatibility: Needs Node 18+ to run scripts/tracking.mjs. Works in any agent that can read files and run shell commands. Works with or without git.
 metadata:
-  version: "0.5.0"
+  version: "0.5.1"
   author: "Srdjan Kojic"
   credit: "Made with love by Srdjan Kojic via nonisoft (https://noni-soft.com), free for everybody to use."
 ---
@@ -68,14 +68,15 @@ Done when `T check` passes, the agent instructions point to `documentation/`, th
 2. After each finished step: `T step I00N "what was done · result"` (it adds the line with the real time), and update Current state.
 3. As they appear: new risks with `T risk add "<risk>" --owner <who> --likelihood <l> --impact <i>`; changed risks with `T risk set`; proposals that should outlive the iteration with `T proposal add "<proposal>" --from I00N` (close them with `T proposal set`); choices with mode 3; challenges and bottlenecks into their sections.
 4. When the iteration changed a module, update its row in `code-map.md` (if the project has one).
-5. When the iteration's goal is met (or abandoned, which you write down in Current state): fill every section, writing `none: <reason>` where nothing applies, then `T finish I00N` and `T check`.
+5. When the iteration's goal is met (or abandoned, which you write down in Current state): fill every section, writing `none: <reason>` where nothing applies, then `T finish I00N` (it refuses while a section is empty) and `T check`.
+6. If `T check` reports a duplicate id after a merge (two branches took the same one): keep both items, then `T renumber <file name>`, or `T renumber R00N|P00N` for a table row (the lower of the two moves). In `risks.md` and `proposals.md` only the first table is read: `T check` names rows outside it, which a merge may leave. Renumber the item that is newer and less cited, and change the mentions it lists that mean the renumbered one. `T new` looks at the other worktrees and branches, so this happens only with branches that were not fetched.
 
 Done when `T check` passes with the iteration marked done.
 
 ### 3. Decide (any choice between approaches that a person could reasonably make differently)
 1. `T new decision "<the choice>"`. Write the Question, at least two real options (each with why it would be better and what could go wrong), and your Recommendation with its evidence. Check facts about libraries, versions and APIs against the installed version or official docs, and cite them.
 2. Put the question to the human: the options in one line each and your recommendation.
-3. When they answer: `T decide D00N accepted|rejected --by "<their name>" --quote "<their exact words>"` (add `--after` if the decision was made before it was written down). If they choose another option, record their words on the decision and adjust the options to match. If they replace an earlier decision: new decision, then `T supersede <old> <new>`.
+3. When they answer: `T decide D00N accepted|rejected --by "<their name>" --quote "<their exact words>"` (add `--after` if the decision was made before it was written down). If they choose another option, record their words on the decision and adjust the options to match. A decided decision keeps its words: `T decide` refuses it. If they replace it: new decision, decided, then `T supersede <old> <new>`.
 4. Write Affects (the paths it changes, or `none: <reason>`) and Consequences, add `decision: D00N` markers where the code would otherwise puzzle a reader, add the id to the current iteration's Decisions section, run `T check`.
 
 Done when the decision is either proposed and asked, or decided with the human's words and its Affects, and `T check` passes.

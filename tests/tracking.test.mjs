@@ -39,7 +39,8 @@ test('a done iteration needs every section, and "none" needs a reason', () => {
   const { dir } = fresh();
   const f = T.create(dir, 'iteration', 'One');
   assert.equal(T.check(dir).code, 0, 'in progress may be empty');
-  T.finishIteration(dir, 'I001');
+  assert.throws(() => T.finishIteration(dir, 'I001'), /cannot be finished yet:\n- section "Goal" is empty/);
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('status: in-progress', 'status: done').replace('finished:', `finished: ${T.now()}`)); // by hand
   const r = T.check(dir);
   assert.equal(r.code, 1);
   assert.ok(r.problems.some((p) => p.includes('"Goal" is empty')));
@@ -157,7 +158,8 @@ test('report compiles the record and must be filled before check passes', () => 
 
 test('metrics count the record and the check log', () => {
   const { dir } = fresh();
-  T.create(dir, 'iteration', 'A'); T.finishIteration(dir, 'I001');
+  const f = T.create(dir, 'iteration', 'A');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('status: in-progress', 'status: done').replace('finished:', `finished: ${T.now()}`)); // by hand, with nothing written
   T.check(dir);
   const m = T.metrics(dir);
   assert.equal(m.iterations.done, 1);
@@ -222,6 +224,7 @@ test('steps carry real timestamps; typed or future times fail', () => {
 test('step refuses an iteration that is already done', () => {
   const { dir } = fresh();
   T.create(dir, 'iteration', 'A');
+  fill(path.join(dir, 'iterations', fs.readdirSync(path.join(dir, 'iterations'))[0]), FULL);
   T.finishIteration(dir, 'I001');
   assert.throws(() => T.step(dir, 'I001', 'late line'), /I001 is done/);
 });
