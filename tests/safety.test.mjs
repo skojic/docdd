@@ -170,22 +170,10 @@ test('renumber moves the lower of two rows, and waits for merge marks to go', ()
   fs.writeFileSync(f, read(f).replace('R002', 'R001'));
   const good = read(f);
   fs.writeFileSync(f, `${good}<<<<<<< HEAD\n`);
-  assert.throws(() => T.renumber(dir, 'R001'), /merge conflict marks/);
+  assert.throws(() => T.renumber(dir, 'R001'), /merge conflict mark/);
   fs.writeFileSync(f, good);
   assert.equal(cli(root, 'renumber', 'R001').stdout.trim(), 'R001 → R002');
   assert.deepEqual(T.parseRisks(read(f)).map((r) => `${r.ID} ${r.Risk}`), ['R001 mine', 'R002 theirs']);
-  assert.deepEqual(T.check(dir).problems, []);
-});
-
-test('rows below a blank line are taken into the table, never doubled', () => {
-  const { dir } = fresh();
-  const f = path.join(dir, 'risks.md');
-  T.riskAdd(dir, 'mine', { owner: 'o' }); T.riskAdd(dir, 'theirs', { owner: 'o' });
-  fs.writeFileSync(f, read(f).replace('| R002', '\n| R001') + '\nA note.\n');
-  T.renumber(dir, 'R001');
-  T.riskSet(dir, 'R002', 'closed');
-  assert.deepEqual(T.parseRisks(read(f)).map((r) => `${r.ID} ${r.Risk} ${r.Status}`), ['R001 mine open', 'R002 theirs closed']);
-  assert.match(read(f), /\nA note\.\n/);
   assert.deepEqual(T.check(dir).problems, []);
 });
 
@@ -202,28 +190,78 @@ test('renumber lists headings that cite the old id, but not the headings of the 
   assert.ok(!r.mentions.some((m) => m.startsWith('challenges')), r.mentions.join());
 });
 
-test('another table below the risks stays as it is; a second copy of the risk header goes', () => {
+// Everything around the register, other tables included, must come out byte for byte.
+const AROUND = ['', '\n## Reviews\n| ID | Reviewed by |\n|---|---|\n| R001 | Ana |\n| P001 | Bo |\n', '\n| Id | Why |\n|---|---|\n| P003 | x |\n| R003 | y |\n', '\n\ntext | ID | more\n\n\n', '\n| ID | Meaning |\n|---|---|\n| low | rarely |'];
+test('risk and proposal commands change the register and nothing else in the file', () => {
+  for (const [file, add, set, status] of [['risks.md', (d, t) => T.riskAdd(d, t, { owner: 'o' }), T.riskSet, 'closed'], ['proposals.md', T.proposalAdd, T.proposalSet, 'done']]) {
+    for (const above of AROUND) for (const below of AROUND) {
+      const { dir } = fresh();
+      const f = path.join(dir, file);
+      const first = add(dir, 'one');
+      const [head, ...rows] = read(f).split(/(?=^\|)/m);
+      fs.writeFileSync(f, `${head}${above}\n\n${rows.join('')}${below}`);
+      set(dir, first, status, 'a | b \\| c');
+      const second = add(dir, 'two');
+      assert.notEqual(second, first);
+      const text = read(f);
+      assert.ok(text.startsWith(`${head}${above}\n\n| ID | `) && text.endsWith(`|\n${below}`), JSON.stringify([above, below, text]));
+      const parsed = (file === 'risks.md' ? T.parseRisks : T.parseProposals)(text);
+      assert.deepEqual(parsed.map((r) => [r.ID, r.Status, r.Note ?? r['Mitigation / note']]), [[first, status, 'a | b \\| c'], [second, 'open', '']]);
+    }
+  }
+});
+
+test('check names a row outside the register; renumber waits until it is moved', () => {
   const { dir } = fresh();
   const f = path.join(dir, 'risks.md');
   T.riskAdd(dir, 'mine', { owner: 'o' }); T.riskAdd(dir, 'theirs', { owner: 'o' });
-  const legend = '| ID | Meaning |\n|---|---|\n| low | rarely |\n';
-  const [header, line] = read(f).split('\n').filter((l) => l.startsWith('|'));
-  fs.writeFileSync(f, read(f).replace('| R002', `\n${header}\n${line}\n| R002`) + `\n${legend}`);
-  T.riskSet(dir, 'R002', 'closed');
-  assert.ok(read(f).includes(`\n\n${legend}`));
-  assert.equal(read(f).split(header).length, 2);
-  assert.equal(read(f).split('\n').filter((l) => l === line).length, 1);
-  assert.deepEqual(T.parseRisks(read(f)).map((r) => r.ID), ['R001', 'R002']);
+  const good = read(f).replace('| R002', '| R001');
+  fs.writeFileSync(f, good.replace(/\n(?=.*theirs)/, '\n\n'));
+  assert.match(T.check(dir).problems.join('\n'), /risks\.md: line \d+: R001 lies outside the table/);
+  assert.throws(() => T.renumber(dir, 'R001'), /outside the table/);
+  fs.writeFileSync(f, good);
+  assert.throws(() => T.riskSet(dir, 'R001', 'closed'), /used twice/);
+  assert.equal(T.renumber(dir, 'R001').id, 'R002');
+  assert.deepEqual(T.check(dir).problems, []);
 });
 
-test('proposal rows in risks.md and risk rows in proposals.md are left alone', () => {
+test('a register that cannot be rewritten without loss is left alone, and check says why', () => {
+  const cases = { 'no id': '| TBD | not numbered yet |', 'does not end': '| R002 | a | b', 'cells for 9 columns': `| R002 |${' x |'.repeat(9)}`, 'merge conflict mark': '<<<<<<< HEAD' };
+  for (const [why, line] of Object.entries(cases)) {
+    const { dir } = fresh();
+    const f = path.join(dir, 'risks.md');
+    T.riskAdd(dir, 'r', { owner: 'o' });
+    fs.writeFileSync(f, `${read(f)}${line}\n`);
+    const before = read(f);
+    for (const change of [() => T.riskAdd(dir, 'x', { owner: 'o' }), () => T.riskSet(dir, 'R001', 'closed'), () => T.renumber(dir, 'R001')]) assert.throws(change, new RegExp(why));
+    assert.equal(read(f), before);
+    assert.ok(T.check(dir).problems.some((p) => p.includes(why)), why);
+  }
   const { dir } = fresh();
-  T.riskAdd(dir, 'r', { owner: 'o' }); T.proposalAdd(dir, 'p');
-  const [risks, proposals] = ['risks.md', 'proposals.md'].map((f) => path.join(dir, f));
-  const other = (id) => `\n| Id | Why |\n|---|---|\n| ${id} | related |\n`;
-  fs.appendFileSync(risks, other('P003')); fs.appendFileSync(proposals, other('R003'));
-  T.riskSet(dir, 'R001', 'closed'); T.riskAdd(dir, 'r2', { owner: 'o' });
-  T.proposalSet(dir, 'P001', 'done'); T.proposalAdd(dir, 'p2');
-  assert.ok(read(risks).endsWith(other('P003')));
-  assert.ok(read(proposals).endsWith(other('R003')));
+  const f = path.join(dir, 'risks.md');
+  T.riskAdd(dir, 'r', { owner: 'o' });
+  fs.writeFileSync(f, read(f).replace('| Impact |', '| Effect |'));
+  assert.throws(() => T.riskAdd(dir, 'x'), /no table with the columns/);
+});
+
+test('line breaks in titles, names and cells do not break the file; comments in steps stay', () => {
+  const { dir } = fresh();
+  const d = T.create(dir, 'decision', 'Two\nstatus: accepted');
+  assert.match(read(d), /^title: Two status: accepted\nstatus: proposed$/m);
+  T.decide(dir, 'D001', 'accepted', 'Own\ner', 'line one\r\n## Affects\nline three');
+  assert.match(read(d), /^decided_by: Own er$/m);
+  assert.match(read(d), /^> line one\n> ## Affects\n> line three$/m);
+  assert.equal(T.riskAdd(dir, 'a\r\n| R009 | b', { owner: 'o' }), 'R001');
+  assert.equal(T.parseRisks(read(path.join(dir, 'risks.md')))[0].Risk, 'a | R009 | b');
+  const i = T.create(dir, 'iteration', 'One');
+  T.step(dir, 'I001', 'removed the <!-- fill --> marks · ok'); T.step(dir, 'I001', 'next · ok');
+  assert.match(read(i), /removed the <!-- fill --> marks · ok\n.*next · ok/);
+});
+
+test('lock: one of ten minutes is removed, also when its number is in use again', () => {
+  const { root, dir } = repo();
+  const lock = path.join(root, '.git', 'docdd.lock');
+  fs.writeFileSync(lock, String(process.ppid));
+  fs.utimesSync(lock, Date.now() / 1000 - 700, Date.now() / 1000 - 700);
+  assert.equal(T.locked(dir, () => 'done', { wait: 2000 }), 'done');
 });
