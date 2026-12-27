@@ -332,7 +332,7 @@ test('C002-3: decide --after marks the decision; sub-minute decisions are flagge
   assert.equal(m.decisions_under_60s, 1);
   const r = fs.readFileSync(T.report(dir), 'utf8');
   assert.match(r, /\| D001 \| One \| accepted \(recorded after\)/);
-  assert.match(r, /not marked as recorded after: D002\./);
+  assert.match(r, /without saying so \(latest: D002\)\./);
 });
 
 test('C002-4: Affects, Evidence paths, code map and code markers are checked against the project', () => {
@@ -547,7 +547,7 @@ test('P001: hook blocks with "no iteration is in progress" when files changed an
   fs.writeFileSync(path.join(root, 'src', 'new.ts'), '');
   let out = JSON.parse(run().stdout);
   assert.equal(out.decision, 'block');
-  assert.match(out.reason, /no iteration is in progress: open one/);
+  assert.match(out.reason, /no iteration is in progress: for a small fix, tracking\.mjs fix .* open one/);
   const it = T.create(dir, 'iteration', 'Work');
   fs.utimesSync(it, past, past);
   for (const f of fs.readdirSync(dir, { recursive: true })) { const p = path.join(dir, f); if (p.endsWith('.md')) fs.utimesSync(p, past, past); }

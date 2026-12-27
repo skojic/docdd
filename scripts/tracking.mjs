@@ -84,6 +84,9 @@ function replaceSection(text, name, content) {
 const oneLine = (s) => String(s).trim().replace(/\s*[\r\n]+\s*/g, ' '); // a line break would end a heading, a step or a frontmatter value
 const blank = (s) => typeof s !== 'string' || !s.trim();
 // The words quoted in a section, without the marks; '' when there are none.
+const withoutHint = (section) => (section || '').replace(/^\s*<!--[\s\S]*?-->/, '').trim(); // the template's; a step may itself name a comment
+// A comment that begins a line is one; a mark inside a step is its text.
+const stepLines = (doc) => (doc.sections['Steps'] || '').replace(/^[ \t]*<!--[\s\S]*?-->/gm, '').split('\n').filter((l) => l.startsWith('- '));
 const quoted = (section) => (section || '').split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, '')).join('\n').trim();
 const quote = (s) => s.split(/\r\n|\r|\n/).map((l) => `> ${l}`).join('\n');
 export const slugify = (s) => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'untitled';
@@ -237,6 +240,9 @@ export function pathRefs(text) {
   }
   return [...new Set(out)];
 }
+// Project paths named in a text that do not exist. A first segment that is not there either is no project path.
+// `path` (removed) says so itself.
+const missingPaths = (root, text) => pathRefs((text || '').replace(/`[^`\n]+`\s*\(removed\)/g, '')).filter((t) => fs.existsSync(path.join(root, t.split('/')[0])) && !fs.existsSync(path.join(root, t)));
 function affectsPaths(section) {
   const c = stripComments(section);
   if (/^none:\s*\S/i.test(c)) return { none: true, paths: [] };
@@ -408,12 +414,30 @@ export function step(dir, id, what) {
   const doc = findById(dir, id);
   if (!doc) throw new Error(`${id} not found`);
   if (doc.fm.status === 'done') throw new Error(`${id} is done; record new work in a new iteration`);
-  const current = (doc.sections['Steps'] || '').replace(/^\s*<!--[\s\S]*?-->/, '').trim(); // only the template's hint goes; a step may name a comment
+  const current = withoutHint(doc.sections['Steps']);
   const line = `- ${now()} · ${oneLine(what)}`;
   fs.writeFileSync(doc.file, replaceSection(doc.text, 'Steps', current ? `${current}\n${line}` : line));
   return line;
 }
 
+// A small fix: one line, no iteration. Each has a file of its own, so that branches never touch the same one.
+const FIXES = 'fixes';
+export function fix(dir, what) {
+  if (blank(what)) throw new Error('describe the fix: what was wrong and changed · result');
+  if (!recordInfo(dir)) throw new Error(`${dir} is not a docdd record; run init`);
+  const ts = now();
+  const line = `- ${ts} · ${oneLine(what)}`;
+  // The name holds no word of the text: what is later taken out of the line must not stay in the name.
+  const name = `${day(ts)}-${hhmm(ts)}${ts.slice(17, 19)}-${String(Date.now() % 1000).padStart(3, '0')}${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
+  fs.mkdirSync(path.join(dir, FIXES), { recursive: true });
+  for (let n = 1; ; n++) {
+    try { fs.writeFileSync(path.join(dir, FIXES, `${name}${n > 1 ? `-${n}` : ''}.md`), `${line}\n`, { flag: 'wx' }); return line; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  }
+}
+const fixFiles = (dir) => { try { return fs.readdirSync(path.join(dir, FIXES)).filter((f) => f.endsWith('.md')).sort().map((f) => path.join(dir, FIXES, f)); } catch { return []; } };
+// { file, line } of every fix, the oldest first.
+const fixes = (dir) => fixFiles(dir).flatMap((file) => readIf(file).split('\n').filter((l) => l.startsWith('- ')).map((line) => ({ file: path.relative(dir, file), line })))
+  .map((x) => ({ ...x, at: Date.parse(x.line.slice(2).split(' · ')[0]) || 0 })).sort((a, b) => a.at - b.at || (a.file < b.file ? -1 : 1));
 // What a finished iteration still lacks.
 const sectionProblems = (doc) => ITERATION_SECTIONS.flatMap((s) => {
   const c = stripComments(doc.sections[s]);
@@ -425,29 +449,52 @@ export function finishIteration(dir, id) {
   if (!doc) throw new Error(`${id} not found`);
   if (doc.fm.status === 'done' && ISO.test(doc.fm.finished || '')) throw new Error(`${id} is already done, finished ${doc.fm.finished}`);
   const unwritten = sectionProblems(doc);
+  const info = recordInfo(dir);
+  if (info && underNewRules(info, doc)) unwritten.push(...missingPaths(path.dirname(path.resolve(dir)), doc.sections['Evidence']).map((t) => `Evidence refers to path ${t}, which does not exist (mark a deleted one: \`${t}\` (removed))`));
   if (unwritten.length) throw new Error(`${id} cannot be finished yet:\n${unwritten.map((p) => '- ' + p).join('\n')}`);
   fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'done', finished: now() }));
   return doc.file;
 }
 
+// The agent may decide small things alone (SKILL.md, mode 3). Such a decision carries a reason instead of a quote,
+// is listed in the report, and the human can overrule it with `decide` at any time.
+const AGENT = 'agent';
+export function decideByAgent(dir, id, reason) {
+  if (blank(reason)) throw new Error('--reason is required: why this one is small enough, and why this option');
+  const doc = findById(dir, id);
+  if (!doc) throw new Error(`${id} not found`);
+  if (doc.fm.status !== 'proposed' || quoted(doc.sections['Human decision'])) throw new Error(`${id} is ${doc.fm.status === 'proposed' ? 'quoting the human already' : `already ${doc.fm.status}`}; an agent decides only an open one`);
+  const ts = now();
+  fs.writeFileSync(doc.file, replaceSection(setFrontmatter(doc.text, { status: 'accepted', decided: ts, decided_by: AGENT }), 'Human decision', `Decided by the agent: ${oneLine(reason)}\n\n— agent, ${ts}`));
+  return doc.file;
+}
+const agentReason = (doc) => ((doc.sections['Human decision'] || '').match(/^Decided by the agent:[ \t]*(\S.*)$/m) || [])[1] || '';
+// By name and by content: a human's quote is never the agent's, whatever name stands beside it.
+const isAgents = (doc) => doc.fm.decided_by === AGENT && !!agentReason(doc) && !quoted(doc.sections['Human decision']);
 export function decide(dir, id, status, by, words, { after = false } = {}) {
   if (!['accepted', 'rejected'].includes(status)) throw new Error('status must be accepted or rejected');
   if (blank(by) || blank(words)) throw new Error('--by and --quote are required: the human and their own words');
   by = oneLine(by);
+  if (by.toLowerCase() === AGENT) throw new Error('--by names the human; for a small choice of your own: decide <id> --agent --reason "..."');
   const doc = findById(dir, id);
   if (!doc) throw new Error(`${id} not found`);
   // Words once recorded stay. A status set by hand, without them or without a time, is completed here.
   const said = quoted(doc.sections['Human decision']);
-  const dated = ISO.test(doc.fm.decided || '');
-  if (doc.fm.status === 'superseded' || (doc.fm.status !== 'proposed' && said && dated && doc.fm.decided_by)) throw new Error(`${id} is already ${doc.fm.status}; its words stay. Write a new decision, then: supersede ${id} <new id>`);
+  const overruled = isAgents(doc) && doc.fm.status === 'accepted';
+  const dated = !overruled && ISO.test(doc.fm.decided || '');
+  if (doc.fm.status === 'superseded' || (doc.fm.status !== 'proposed' && !overruled && said && dated && doc.fm.decided_by)) throw new Error(`${id} is already ${doc.fm.status}; its words stay. Write a new decision, then: supersede ${id} <new id>`);
   const other = said && (said !== quoted(quote(words)) || (doc.fm.decided_by && doc.fm.decided_by !== by) || (['accepted', 'rejected'].includes(doc.fm.status) && doc.fm.status !== status));
-  if (other) throw new Error(`${id} already quotes "${said}" (${doc.fm.status}${doc.fm.decided_by ? `, ${doc.fm.decided_by}` : ''}); pass the same words, name and status to complete it`);
+  if (other && !overruled) throw new Error(`${id} already quotes "${said}" (${doc.fm.status}${doc.fm.decided_by ? `, ${doc.fm.decided_by}` : ''}); pass the same words, name and status to complete it`);
   const ts = dated ? doc.fm.decided : now();
   const fm = { status, decided: ts, decided_by: by };
   if (after) fm.recorded_after = 'true';
   let text = setFrontmatter(doc.text, fm);
   const note = after ? ' · recorded after the decision was made; the quote is the words that show it' : '';
-  text = replaceSection(text, 'Human decision', `${quote(words)}\n\n— ${by}, ${ts}${note}`);
+  // What the agent's decision had replaced is in force again.
+  if (overruled && status === 'rejected') for (const d of listKind(dir, 'decision').filter((x) => x.fm.status === 'superseded' && x.fm.superseded_by === id)) {
+    fs.writeFileSync(d.file, setFrontmatter(d.text, { status: d.fm.status_before || (d.fm.decided ? 'accepted' : 'proposed'), superseded_by: '', status_before: '' }));
+  }
+  text = replaceSection(text, 'Human decision', `${quote(words)}\n\n— ${by}, ${ts}${note}${overruled ? `\n\nBefore that, on ${doc.fm.decided}, decided by the agent: ${agentReason(doc)}` : ''}`);
   fs.writeFileSync(doc.file, text);
   return doc.file;
 }
@@ -458,15 +505,17 @@ export function supersede(dir, oldId, newId) {
   const next = findById(dir, newId);
   if (!next) throw new Error(`${newId} not found`);
   if (oldId === newId) throw new Error('a decision cannot supersede itself');
-  if (doc.fm.status === 'superseded' && findById(dir, doc.fm.superseded_by)) throw new Error(`${oldId} is already superseded by ${doc.fm.superseded_by}`);
+  const by = doc.fm.status === 'superseded' && findById(dir, doc.fm.superseded_by);
+  if (by && by.fm.status !== 'rejected') throw new Error(`${oldId} is already superseded by ${doc.fm.superseded_by}`);
   // The replacement may have been replaced since; what counts is where that ends.
   let last = next;
   for (const passed = new Set(); last.fm.status === 'superseded' && !passed.has(last.fm.id); last = findById(dir, last.fm.superseded_by) || last) {
     if (last.fm.superseded_by === oldId) throw new Error(`${oldId} replaces ${last.fm.id} already; it cannot be replaced by it too`);
     passed.add(last.fm.id);
   }
+  if (isAgents(last) && doc.fm.decided_by && !isAgents(doc)) throw new Error(`${oldId} is the human's decision; one made by the agent cannot replace it. Ask, then: decide ${last.fm.id} accepted --by ... --quote ...`);
   if (last.fm.status !== 'accepted') throw new Error(`${last.fm.id} is ${last.fm.status}; only an accepted decision can replace another`);
-  fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'superseded', superseded_by: newId }));
+  fs.writeFileSync(doc.file, setFrontmatter(doc.text, { status: 'superseded', superseded_by: newId, status_before: doc.fm.status === 'superseded' ? doc.fm.status_before || 'accepted' : doc.fm.status }));
   return doc.file;
 }
 
@@ -574,11 +623,13 @@ export function renumber(dir, what) {
   const mentions = [];
   const mention = new RegExp(`(?<![\\w:])${old}(?!\\d)`);
   const heading = new RegExp(`^(?:id:|# ${old}(?!\\d)|### ${old}-\\d)`);
-  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md'].map((f) => path.join(dir, f))];
+  const files = [...Object.keys(KINDS).flatMap((k) => listKind(dir, k).map((d) => d.file)), ...['risks.md', 'proposals.md', 'code-map.md'].map((f) => path.join(dir, f)), ...fixFiles(dir)];
   for (const f of files) {
     const isItem = !!kind && idOf(path.basename(f)) === old || path.basename(f).startsWith(`${id}-`);
     const isRegister = !kind && path.basename(f) === REGISTERS[old[0]].file;
-    readIf(f).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, '')).split('\n').forEach((l, i) => {
+    // The template's hints name the item itself; elsewhere a comment mark is text.
+    const text = isItem ? readIf(f).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, '')) : readIf(f);
+    text.split('\n').forEach((l, i) => {
       const own = (isItem && heading.test(l)) || (isRegister && rowId(l, old[0]) === old && !mention.test(l.replace(old, '')));
       if (mention.test(l) && !own) mentions.push(`${path.relative(dir, f)}:${i + 1}`);
     });
@@ -650,7 +701,7 @@ export function check(dir, source = 'cli') {
     return targets.some((t) => checkouts(t).some((c) => fs.existsSync(path.join(c, m[2]))) || onBranch(t, m[2])) ? '' : `does not exist in ${targets.join(' or ')} (mark a deleted path "(removed)")`;
   };
   const pathCheck = (where, text) => {
-    for (const t of pathRefs(text)) if (exists(t.split('/')[0]) && !exists(t)) add(where, `refers to path ${t}, which does not exist`);
+    for (const t of missingPaths(root, text)) add(where, `refers to path ${t}, which does not exist`);
   };
   const ids = new Set();
   const all = {};
@@ -704,6 +755,15 @@ export function check(dir, source = 'cli') {
   };
   for (const p of proposals) refCheck(`proposals.md ${p.ID}`, `${p.From} ${p.Note}`);
   const inProgress = all.iteration.filter((d) => d.fm.status === 'in-progress');
+  const stampCheck = (where, kind, lines) => {
+    for (const l of lines) {
+      const ts = l.slice(2).split(' · ')[0].trim();
+      if (ts === 'reconstructed') continue;
+      if (!ISO.test(ts)) add(where, `${kind} "${l.slice(0, 60)}" has no full timestamp (use: tracking.mjs ${kind})`);
+      else if (Date.parse(ts) > Date.now() + 60e3) add(where, `${kind} "${l.slice(0, 60)}" is timestamped in the future`);
+    }
+  };
+  for (const { file, line } of fixes(dir)) { stampCheck(file, 'fix', [line]); refCheck(file, line); }
   const undeclared = inProgress.filter((d) => !d.fm.parallel_with);
   if (undeclared.length > 1) add('iterations', `${undeclared.length} iterations in progress without a parallel_with line (${undeclared.map((d) => d.fm.id).join(', ')}); finish one, or open the second with --parallel`);
   for (const d of all.iteration.filter((x) => x.fm.parallel_with)) {
@@ -719,14 +779,10 @@ export function check(dir, source = 'cli') {
       if (!d.fm.finished) add(where, 'done without a finished timestamp (use: tracking.mjs finish)');
       for (const p of sectionProblems(d)) add(where, p);
     }
-    for (const l of stripComments(d.sections['Steps']).split('\n').filter((l) => l.startsWith('- '))) {
-      const ts = l.slice(2).split(' · ')[0].trim();
-      if (ts === 'reconstructed') continue;
-      if (!ISO.test(ts)) add(where, `step "${l.slice(0, 60)}" has no full timestamp (use: tracking.mjs step)`);
-      else if (Date.parse(ts) > Date.now() + 60e3) add(where, `step "${l.slice(0, 60)}" is timestamped in the future`);
-    }
+    stampCheck(where, 'step', stepLines(d));
     refCheck(where, d.body);
-    if (underNewRules(info, d)) pathCheck(where, `${d.sections['Steps'] || ''}\n${d.sections['Evidence'] || ''}`);
+    // Steps say what was done then, and finished work is history: code moves on. `finish` looked at the evidence once.
+    if (d.fm.status === 'in-progress' && underNewRules(info, d)) pathCheck(where, d.sections['Evidence']);
   }
   for (const d of all.decision) {
     const where = `decisions/${d.name}`;
@@ -740,7 +796,8 @@ export function check(dir, source = 'cli') {
     if (decided) {
       if (!ISO.test(d.fm.decided || '')) add(where, `${d.fm.status} without a decided timestamp (use: tracking.mjs decide)`);
       if (!d.fm.decided_by) add(where, `${d.fm.status} without decided_by`);
-      if (!/^>[ \t]*\S/m.test(d.sections['Human decision'] || '')) add(where, `${d.fm.status} without the human's words quoted under "Human decision"`);
+      if (d.fm.decided_by === AGENT && !quoted(d.sections['Human decision'])) { if (!agentReason(d)) add(where, 'decided by the agent without a reason; write it after "Decided by the agent:"'); }
+      else if (!/^>[ \t]*\S/m.test(d.sections['Human decision'] || '')) add(where, `${d.fm.status} without the human's words quoted under "Human decision"`);
     }
     if (d.fm.status === 'superseded' && !ids.has(d.fm.superseded_by)) add(where, `superseded_by "${d.fm.superseded_by || ''}" does not exist`);
     refCheck(where, d.body);
@@ -749,9 +806,9 @@ export function check(dir, source = 'cli') {
         const a = affectsPaths(d.sections['Affects']);
         if (!a.none && !a.paths.length) add(where, 'accepted without "Affects": list the paths it changes as "- path", or "none: <reason>"');
       }
-      pathCheck(where, `${d.sections['Recommendation'] || ''}\n${d.sections['Consequences'] || ''}`);
+      if (['proposed', 'accepted'].includes(d.fm.status)) pathCheck(where, `${d.sections['Recommendation'] || ''}\n${d.sections['Consequences'] || ''}`);
     }
-    if (d.sections['Affects'] !== undefined) for (const p of affectsPaths(d.sections['Affects']).paths) {
+    if (['proposed', 'accepted'].includes(d.fm.status) && d.sections['Affects'] !== undefined) for (const p of affectsPaths(d.sections['Affects']).paths) {
       const problem = affectsProblem(p);
       if (problem) add(where, `Affects ${p}, which ${problem}`);
     }
@@ -770,7 +827,7 @@ export function check(dir, source = 'cli') {
         if (!OUTCOMES.includes(p.fields.Outcome)) add(`${where} ${p.id}`, `outcome "${p.fields.Outcome || ''}" is not one of ${OUTCOMES.join(', ')}`);
         if (strict && !p.fields.Recommendation) add(`${where} ${p.id}`, 'answered without a Recommendation line, so the answer cannot be mapped to an outcome');
       } else if (d.fm.status === 'answered') add(`${where} ${p.id}`, 'challenge marked answered but this point has no answer');
-      if (strict) pathCheck(`${where} ${p.id}`, p.fields.Evidence || '');
+      if (strict && d.fm.status === 'open') pathCheck(`${where} ${p.id}`, p.fields.Evidence || '');
     }
     refCheck(where, d.body);
   }
@@ -789,7 +846,7 @@ export function check(dir, source = 'cli') {
   for (const m of findMarkers(root, dir)) if (!ids.has(m.id) && (m.id.length === 4 || past999.has('D'))) add(`${m.file}:${m.line}`, `code marker "decision: ${m.id}" names a decision that does not exist`);
   for (const f of fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f))) {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
-    if (/<!--\s*fill/.test(text)) add(f, 'has unfilled <!-- fill --> sections');
+    if (unwrittenReport(text)) add(f, 'has unfilled <!-- fill --> sections');
   }
   const result = { code: problems.length ? 1 : 0, problems, notes };
   try { fs.appendFileSync(path.join(dir, 'check-log.jsonl'), JSON.stringify({ at: now(), source, pass: !problems.length, problems }) + '\n'); } catch {}
@@ -802,7 +859,7 @@ function health(dir) {
   const decs = listKind(dir, 'decision');
   let live = 0, reconstructed = 0, shared = 0;
   for (const d of its) {
-    const lines = stripComments(d.sections['Steps']).split('\n').filter((l) => l.startsWith('- '));
+    const lines = stepLines(d);
     const stamps = lines.filter((l) => /^- \d{4}-/.test(l)).map((l) => l.slice(2).split(' · ')[0].trim());
     live += stamps.length;
     reconstructed += lines.filter((l) => l.startsWith('- reconstructed · ')).length;
@@ -812,7 +869,7 @@ function health(dir) {
   }
   const total = live + reconstructed;
   const after = decs.filter((d) => d.fm.recorded_after === 'true').map((d) => d.fm.id);
-  const fast = decs.filter((d) => d.fm.recorded_after !== 'true' && d.fm.proposed && d.fm.decided && Date.parse(d.fm.decided) - Date.parse(d.fm.proposed) < 60e3).map((d) => d.fm.id);
+  const fast = decs.filter((d) => d.fm.recorded_after !== 'true' && !isAgents(d) && d.fm.proposed && d.fm.decided && Date.parse(d.fm.decided) - Date.parse(d.fm.proposed) < 60e3).map((d) => d.fm.id);
   return { live, reconstructed, share: total ? Math.round((reconstructed / total) * 100) / 100 : null, shared, after, fast };
 }
 
@@ -825,6 +882,13 @@ function overlapping(its, src) {
   return its.filter((d) => d !== src && Date.parse(d.fm.started) < end(src) && end(d) > Date.parse(src.fm.started));
 }
 
+const BY_AGENT = 'Decided by the agent';
+// Text copied into a report must not pass for one of its own marks.
+const inReport = (l) => l.replace(/<!--/g, '&lt;!--');
+const unwrittenReport = (text) => /^\s*<!--\s*fill/m.test(text);
+const RECENT = 10; // of decisions, iterations and fixes; the folders hold the rest
+const older = (n, where) => (n > 0 ? [`\n${n} older not listed: \`${where}\`.`] : []);
+const reportFiles = (dir) => fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f)).sort();
 export function report(dir, { from = '' } = {}) {
   const ts = now();
   const its = listKind(dir, 'iteration');
@@ -845,6 +909,17 @@ export function report(dir, { from = '' } = {}) {
   const openRisks = risks.filter((r) => r.Status === 'open');
   const unanswered = chs.flatMap((d) => parsePoints(d.sections['Points']).filter((p) => !p.fields.Outcome).map((p) => ({ ...p, file: d.name })));
   const h = health(dir);
+  // A report of the same minute is replaced only while it is unwritten.
+  let file = path.join(dir, `state-report-${day(ts)}-${hhmm(ts)}.md`);
+  if (fs.existsSync(file) && !unwrittenReport(readIf(file))) file = file.replace(/\.md$/, `${ts.slice(17, 19)}.md`);
+  // What the agent decided is shown until a written report has shown it. Known by title and time: an id may be
+  // given to another decision by `renumber`, and a merge brings decisions older than the last report.
+  const shown = reportFiles(dir).map((f) => readIf(path.join(dir, f))).filter((t) => !unwrittenReport(t))
+    .flatMap((t) => Object.entries(parseDoc(t).sections).filter(([name]) => name.startsWith(BY_AGENT)).map(([, text]) => text)).join('\n');
+  const mark = (d) => inReport(` · ${d.fm.title} · ${d.fm.decided}: `);
+  const byAgent = decs.filter((d) => isAgents(d) && d.fm.status === 'accepted' && !shown.includes(mark(d)));
+  const decided = decs.filter((d) => d.fm.status !== 'proposed').sort((a, b) => (Date.parse(a.fm.decided) || 0) - (Date.parse(b.fm.decided) || 0));
+  const small = fixes(dir).map((x) => x.line);
   const notRead = (letter) => unread(dir, letter).map(({ file, what }) => `\n- Not read, so not listed here: ${file}, ${what}`).join('');
   const out = [
     '---',
@@ -869,23 +944,27 @@ export function report(dir, { from = '' } = {}) {
     others.length ? others.map((d) => `- ${d.fm.id} · ${d.fm.title}${parallelOf(d)}, started ${d.fm.started}\n  - Goal: ${stripComments(d.sections['Goal']) || 'not written yet'}`).join('\n') : 'None.',
     '',
     `## Ran alongside ${src ? src.fm.id : '—'}`,
-    alongside.length ? alongside.map((d) => `- ${d.fm.id} · ${d.fm.title} · ${d.fm.status}${parallelOf(d)} · ${d.fm.started}${d.fm.finished ? ' → ' + d.fm.finished : ''}`).join('\n') : 'Nothing: no other iteration overlapped it in time.',
+    alongside.length ? alongside.map((d) => `- ${d.fm.id} · ${d.fm.title} · ${d.fm.status}${parallelOf(d)}`).join('\n') : 'Nothing: no other iteration overlapped it in time.',
     '',
     '## Awaiting a human decision',
     awaiting.length ? awaiting.map((d) => `- ${d.fm.id} · ${d.fm.title} (proposed ${d.fm.proposed})`).join('\n') : 'Nothing.',
     '',
+    `## ${BY_AGENT}, not shown in an earlier report`,
+    byAgent.length ? byAgent.map((d) => `- ${d.fm.id}${mark(d)}${agentReason(d)}`).join('\n') : 'Nothing.',
+    '',
     '## Unanswered challenge points',
     unanswered.length ? unanswered.map((p) => `- ${p.id} · ${p.claim}\n  - Question: ${p.fields.Question || '—'}`).join('\n') : 'Nothing.',
     '',
-    '## Decisions',
-    decs.length ? ['| ID | Decision | Status | Decided | By |', '|---|---|---|---|---|', ...decs.map((d) => `| ${d.fm.id} | ${cell(d.fm.title)} | ${d.fm.status}${d.fm.superseded_by ? ' by ' + d.fm.superseded_by : ''}${d.fm.recorded_after === 'true' ? ' (recorded after)' : ''} | ${d.fm.decided || '—'} | ${cell(d.fm.decided_by || '—')} |`)].join('\n') : 'None recorded.',
+    '## Recent decisions',
+    decided.length ? ['| ID | Decision | Status | Decided | By |', '|---|---|---|---|---|', ...decided.slice(-RECENT).map((d) => `| ${d.fm.id} | ${cell(d.fm.title)} | ${d.fm.status}${d.fm.superseded_by ? ' by ' + d.fm.superseded_by : ''}${d.fm.recorded_after === 'true' ? ' (recorded after)' : ''} | ${day(d.fm.decided || '—')} | ${cell(d.fm.decided_by || '—')} |`)].join('\n') : 'None recorded.',
+    ...older(decided.length - RECENT, 'decisions/'),
     '',
     '## Open risks',
     openRisks.length ? ['| ID | Risk | Likelihood | Impact | Owner |', '|---|---|---|---|---|', ...openRisks.map((r) => `| ${r.ID} | ${cell(r.Risk)} | ${cell(r.Likelihood)} | ${cell(r.Impact)} | ${cell(r.Owner)} |`)].join('\n') : 'None open.',
     ...(notRead('R') ? [notRead('R')] : []),
     '',
     '## Open proposals',
-    proposals.length ? ['| ID | Proposal | From | Opened |', '|---|---|---|---|', ...proposals.map((p) => `| ${p.ID} | ${cell(p.Proposal)} | ${cell(p.From || '—')} | ${p.Opened} |`)].join('\n') : 'None open.',
+    proposals.length ? ['| ID | Proposal | From | Opened |', '|---|---|---|---|', ...proposals.map((p) => `| ${p.ID} | ${cell(p.Proposal)} | ${cell(p.From || '—')} | ${day(p.Opened)} |`)].join('\n') : 'None open.',
     ...(notRead('P') ? [notRead('P')] : []),
     '',
     `## Bottlenecks (from ${src ? src.fm.id : '—'})`,
@@ -896,17 +975,20 @@ export function report(dir, { from = '' } = {}) {
     '',
     '## Record health',
     `- Steps: ${h.live} recorded live, ${h.reconstructed} reconstructed${h.share === null ? '' : ` (${Math.round(h.share * 100)}% reconstructed)`}; ${h.shared} live steps share a timestamp with another step.`,
-    `- Decisions recorded after they were made: ${h.after.length ? h.after.join(', ') : 'none'}.`,
-    `- Decisions decided less than a minute after they were proposed, not marked as recorded after: ${h.fast.length ? h.fast.join(', ') : 'none'}.`,
+    `- Of ${decs.length} decisions, ${h.after.length} were recorded after they were made, and ${h.fast.length} decided less than a minute after they were proposed without saying so${h.fast.length ? ` (latest: ${h.fast.slice(-3).join(', ')})` : ''}.`,
     '',
-    '## Iterations',
-    its.length ? its.map((d) => `- ${d.fm.id} · ${d.fm.title} · ${d.fm.status}${parallelOf(d)} · ${d.fm.started}${d.fm.finished ? ' → ' + d.fm.finished : ''}`).join('\n') : 'None.',
+    '## Recent iterations',
+    its.length ? its.slice(-RECENT).map((d) => `- ${d.fm.id} · ${d.fm.title} · ${d.fm.status}${parallelOf(d)} · ${day(d.fm.started || '—')}${d.fm.finished ? ' → ' + day(d.fm.finished) : ''}`).join('\n') : 'None.',
+    ...older(its.length - RECENT, 'iterations/'),
+    '',
+    '## Recent small fixes',
+    small.length ? small.slice(-RECENT).join('\n') : 'None.',
+    ...older(small.length - RECENT, `${FIXES}/`),
     '',
     '## Next steps',
     '<!-- fill: the next 1–5 steps, each tied to an iteration, decision, risk, proposal or challenge id above. -->',
     '',
-  ].join('\n');
-  const file = path.join(dir, `state-report-${day(ts)}-${hhmm(ts)}.md`);
+  ].map((l) => (l.startsWith('<!-- fill') ? l : inReport(l))).join('\n');
   fs.writeFileSync(file, out);
   return file;
 }
@@ -924,27 +1006,37 @@ function newestRecordChange(dir) {
   walk(dir);
   return t;
 }
+const brief = (s) => (s.length > 70 ? `${s.slice(0, 70).trimEnd()}…` : s);
 export function status(dir) {
   const info = fs.existsSync(dir) ? recordInfo(dir) : null;
   if (!info) return `${dir} is not a docdd record; run init`;
   const its = listKind(dir, 'iteration');
-  const reports = fs.readdirSync(dir).filter((f) => /^state-report-.*\.md$/.test(f)).sort();
+  const reports = reportFiles(dir);
   const lines = [];
   lines.push(`schema: ${info.schema}${info.schema < SCHEMA ? ` (run upgrade to move to ${SCHEMA})` : ''}`);
   let latest = `latest report: ${reports.at(-1) || 'none'}`;
-  if (reports.length && newestRecordChange(dir) > fs.statSync(path.join(dir, reports.at(-1))).mtimeMs) latest += ' (older than the latest record change; run report)';
+  if (reports.length && newestRecordChange(dir) > fs.statSync(path.join(dir, reports.at(-1))).mtimeMs) latest += ' (older than the latest record change; what follows is current)';
   lines.push(latest);
   const ip = its.filter((d) => d.fm.status === 'in-progress');
   lines.push(`in progress: ${ip.length ? ip.map((d) => `${d.fm.id} ${d.fm.title}${parallelOf(d)}`).join('; ') : 'none'}`);
   if (ip.length > 1) lines.push('  more than one iteration is open: record only into the one you opened; report with --from <yours>');
+  const last = its.filter((d) => d.fm.status === 'done').sort((a, b) => (Date.parse(a.fm.finished) || 0) - (Date.parse(b.fm.finished) || 0)).at(-1);
+  if (last) {
+    const state = oneLine(stripComments(last.sections['Current state']));
+    lines.push(`last finished: ${last.fm.id} ${last.fm.title} (${day(last.fm.finished || '—')})`, `  current state then: ${state.length > 600 ? `${state.slice(0, 600)}… (more in iterations/${last.name})` : state || 'not written'}`);
+  }
+  const recent = listKind(dir, 'decision').filter((d) => d.fm.status === 'accepted').sort((a, b) => (Date.parse(a.fm.decided) || 0) - (Date.parse(b.fm.decided) || 0)).slice(-5);
+  if (recent.length) lines.push(`latest decisions: ${recent.map((d) => `${d.fm.id} ${d.fm.title}${isAgents(d) ? ' (by the agent)' : ''}`).join('; ')}`);
+  const small = fixes(dir);
+  if (small.length) lines.push(`small fixes: ${small.length}, the latest: ${small.at(-1).line.slice(2)}`);
   const awaiting = listKind(dir, 'decision').filter((d) => d.fm.status === 'proposed');
   lines.push(`awaiting a human decision: ${awaiting.length ? awaiting.map((d) => `${d.fm.id} ${d.fm.title}`).join('; ') : 'none'}`);
   const unanswered = listKind(dir, 'challenge').flatMap((d) => parsePoints(d.sections['Points']).filter((p) => !p.fields.Outcome).map((p) => p.id));
   lines.push(`unanswered challenge points: ${unanswered.length ? unanswered.join(', ') : 'none'}`);
   const open = parseRisks(readIf(path.join(dir, 'risks.md'))).filter((r) => r.Status === 'open');
-  lines.push(`open risks: ${open.length ? open.map((r) => r.ID).join(', ') : 'none'}`);
+  lines.push(`open risks: ${open.length ? open.map((r) => `${r.ID} ${brief(r.Risk)}`).join('; ') : 'none'}`);
   const props = parseProposals(readIf(path.join(dir, 'proposals.md'))).filter((p) => p.Status === 'open');
-  lines.push(`open proposals: ${props.length ? props.map((p) => p.ID).join(', ') : 'none'}`);
+  lines.push(`open proposals: ${props.length ? props.map((p) => `${p.ID} ${brief(p.Proposal)}`).join('; ') : 'none'}`);
   for (const { file, what } of ['R', 'P'].flatMap((l) => unread(dir, l))) lines.push(`NOT READ, so not listed above: ${file}, ${what}`);
   return lines.join('\n');
 }
@@ -957,7 +1049,7 @@ export function metrics(dir) {
   const proposals = parseProposals(readIf(path.join(dir, 'proposals.md')));
   const count = (arr, f) => arr.reduce((m, x) => ((m[f(x)] = (m[f(x)] || 0) + 1), m), {});
   const hours = (a, b) => (Date.parse(b) - Date.parse(a)) / 36e5;
-  const decided = decs.filter((d) => d.fm.decided && d.fm.proposed).map((d) => hours(d.fm.proposed, d.fm.decided));
+  const decided = decs.filter((d) => d.fm.decided && d.fm.proposed && !isAgents(d)).map((d) => hours(d.fm.proposed, d.fm.decided));
   const points = chs.flatMap((d) => parsePoints(d.sections['Points']));
   const log = readIf(path.join(dir, 'check-log.jsonl')).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const hookRuns = log.filter((l) => l.source === 'hook');
@@ -969,6 +1061,7 @@ export function metrics(dir) {
     iterations: count(its, (d) => d.fm.status),
     decisions: count(decs, (d) => d.fm.status),
     median_hours_proposed_to_decided: median(decided),
+    decisions_by_agent: decs.filter(isAgents).length,
     decisions_recorded_after: h.after.length,
     decisions_under_60s: h.fast.length,
     challenge_points: points.length,
@@ -976,6 +1069,7 @@ export function metrics(dir) {
     risks: count(risks, (r) => r.Status),
     proposals: count(proposals, (p) => p.Status),
     register_lines_not_read: unread(dir, 'R').length + unread(dir, 'P').length,
+    small_fixes: fixes(dir).length,
     check_runs: log.length,
     check_runs_failed: log.filter((l) => !l.pass).length,
     problems_caught: log.reduce((n, l) => n + l.problems.length, 0),
@@ -991,7 +1085,7 @@ export function metrics(dir) {
 // ---------- CLI ----------
 // Options that always take a value: the next argument is the value even if it starts
 // with "--" (a quote may), and a missing value is an error, not `true`.
-const VALUE_FLAGS = new Set(['dir', 'by', 'quote', 'owner', 'likelihood', 'impact', 'note', 'from']);
+const VALUE_FLAGS = new Set(['dir', 'by', 'quote', 'reason', 'owner', 'likelihood', 'impact', 'note', 'from']);
 export function parseArgs(argv) {
   const pos = [], opt = {};
   for (let i = 0; i < argv.length; i++) {
@@ -1020,9 +1114,11 @@ const USAGE = `usage: node tracking.mjs <command> [--dir documentation]
                                         without source files and test subfolders as one row); --top: one row
                                         per top-level entry
   step I00N "what was done · result"     append a step line with the real time
+  fix "what was wrong and changed · result"   a small fix: one line in fixes/, no iteration needed
   finish I00N                           mark an iteration done, with the finished timestamp
   decide D00N accepted|rejected --by "Name" --quote "their words" [--after]
                                         --after: the decision was made before it was written down
+  decide D00N --agent --reason "why"     a small choice the agent makes alone; the human can overrule it with decide
   supersede D00N D00M                   D00N is replaced by D00M
   answer C00N-K change|keep|defer --by "Name" --quote "their words"
   risk add "text" --owner X [--likelihood L] [--impact I] [--note N]
@@ -1033,11 +1129,11 @@ const USAGE = `usage: node tracking.mjs <command> [--dir documentation]
                                         I00N (default: the latest finished iteration)
   renumber <file name>|R00N|P00N        two items got the same id on two branches: give this one (of two rows, the
                                         lower) the next free id, and list where the old id is mentioned
-  check                                 exit 0 pass, 1 fail (problems listed), 2 cannot evaluate
+  check                                 exit 0 pass, 1 fail (problems listed), 2 cannot evaluate; warnings in brackets
   metrics                               counts for measuring the record (JSON)
 Values may also be written --quote=<text>.`;
 
-const WRITES = new Set(['init', 'upgrade', 'new', 'step', 'finish', 'decide', 'supersede', 'answer', 'risk', 'proposal', 'renumber', 'report']);
+const WRITES = new Set(['init', 'upgrade', 'new', 'step', 'fix', 'finish', 'decide', 'supersede', 'answer', 'risk', 'proposal', 'renumber', 'report']);
 
 const isMain = () => { try { return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]); } catch { return false; } };
 if (process.argv[1] && isMain()) {
@@ -1052,8 +1148,15 @@ if (process.argv[1] && isMain()) {
       case 'status': console.log(status(dir)); break;
       case 'new': console.log(a === 'codemap' ? codemap(dir, { top: !!opt.top }) : create(dir, a, b, { parallel: !!opt.parallel })); break;
       case 'step': console.log(step(dir, a, b)); break;
+      case 'fix': console.log(fix(dir, a)); break;
       case 'finish': console.log(finishIteration(dir, a)); break;
-      case 'decide': console.log(decide(dir, a, b, opt.by, opt.quote, { after: !!opt.after })); break;
+      case 'decide':
+        if (opt.agent) {
+          if (b && b !== 'accepted') throw new Error('an agent can only accept an option; leave the decision open to ask the human');
+          if (opt.by || opt.quote) throw new Error('--agent goes with --reason; --by and --quote are for the human');
+          console.log(decideByAgent(dir, a, opt.reason)); break;
+        }
+        console.log(decide(dir, a, b, opt.by, opt.quote, { after: !!opt.after })); break;
       case 'supersede': console.log(supersede(dir, a, b)); break;
       case 'answer': console.log(answer(dir, a, b, opt.by, opt.quote)); break;
       case 'risk':
@@ -1077,7 +1180,7 @@ if (process.argv[1] && isMain()) {
         const r = check(dir);
         console.log(r.code === 0 ? 'PASS' : r.code === 1 ? `FAIL (${r.problems.length})` : 'CANNOT EVALUATE');
         for (const p of r.problems) console.log('- ' + p);
-        for (const n of new Set(r.notes)) console.log(`(${n})`);
+        for (const n of new Set(r.notes || [])) console.log(`(${n})`);
         process.exit(r.code);
       }
       case 'metrics': console.log(JSON.stringify(metrics(dir), null, 2)); break;

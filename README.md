@@ -2,7 +2,7 @@
 
 Documentation-driven development. Formerly `noni-documentation-tracking`; records made under that name keep working.
 
-An agent skill (Agent Skills format, `SKILL.md`) that keeps a project's build record in `documentation/` while it is built: iterations, steps, decisions with the human's own words, risks, challenges, bottlenecks, proposals, and dated state reports. `scripts/tracking.mjs` writes ids, timestamps and decisions and checks the record pass/fail, including that the paths and `decision: D00N` code markers it cites exist; the agent writes the prose.
+An agent skill (Agent Skills format, `SKILL.md`) that keeps a project's build record in `documentation/` while it is built: iterations, steps, small fixes, decisions with the human's own words (small ones by the agent, with a reason), risks, challenges, bottlenecks, proposals, and dated state reports. `scripts/tracking.mjs` writes ids, timestamps and decisions and checks the record pass/fail, including that the paths and `decision: D00N` code markers it cites exist; the agent writes the prose.
 
 ## Install
 - **Claude Code:** link or copy this folder to `~/.claude/skills/docdd` (all projects) or `<project>/.claude/skills/`.
