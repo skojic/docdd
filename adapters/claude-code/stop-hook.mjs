@@ -6,8 +6,8 @@
 //  (c) this session wrote files in a project, or in one linked to it (scripts/links.mjs), after it last
 //      wrote the record that owns that project: its own documentation/, else the one of its group.
 // (c) starts from the session's own calls (session.mjs), so it holds after commits, merges and in git
-// worktrees; a path from a shell command counts only when the file really changed since the command began. Work whose
-// commits also hold a later step or fix counts as recorded, however the step was written.
+// worktrees; a path from a shell command counts only when the file really changed since the command began. A step
+// counts however it was written, once a commit of this session holds it.
 // It may ask when there was nothing worth recording; the answer is then one step saying so.
 // Projects without a record of their own or of a group, and documentation/ folders without the marker, are
 // left alone. Returns early when stop_hook_active is set, so it never loops.
@@ -17,7 +17,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { check, recordInfo, walkProject, parseCodeMap, openIterations, isIgnoredPath } from '../../scripts/tracking.mjs';
 import { groupOf, git, gitEnv, projectName, checkouts, inside } from '../../scripts/links.mjs';
-import { sessionCalls, homeOf, real, NOWHERE } from './session.mjs';
+import { sessionCalls, madeBy, homeOf, real, NOWHERE } from './session.mjs';
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
@@ -43,7 +43,8 @@ for (const p of projects) p.record = p.folders.some(hasRecord) ? p : projects.fi
 if (!projects.some((p) => p.record)) process.exit(0);
 
 // ---------- (c) what this session wrote, and whether it recorded it afterwards ----------
-const { calls, worktrees } = sessionCalls(input.transcript_path, cwd);
+const session = sessionCalls(input.transcript_path, cwd);
+const { calls, worktrees } = session;
 // The project and folder a written path lies in; the deepest folder wins, as a worktree may lie inside a checkout.
 function locate({ path: p, prefix }) {
   const places = projects.flatMap((project) => project.folders.map((folder) => ({ project, folder })));
@@ -124,28 +125,63 @@ const tracked = (folder, file) => !!(fs.existsSync(folder) && git(folder, 'ls-fi
 const isWork = ({ project, folder, file }) => path.basename(file) !== '.DS_Store'
   && ((!isIgnoredPath(file) && !LOCAL.test(path.basename(file))) || tracked(folder, file) || tracked(project.folders[0], file));
 
-const pending = new Map(projects.map((p) => [p, new Map()])); // project → file → when the call that last wrote it began
-const recorded = new Map(); // project with a record → folder of the copy this session wrote last, and when
-for (const call of calls) {
-  const wrote = call.writes.flatMap((w) => locate(w).filter((x) => changedBy(call, w, x)));
-  for (const w of wrote) {
-    const { project, file } = w;
-    if (project.record === project && inside(file, 'documentation')) continue;
-    if (!isWork(w)) continue;
-    pending.get(project).set(file || '.', call.from);
+// The text of a command does not always show that it records, for example when a script of the session's own calls
+// tracking.mjs. Git does: a commit this session made adds a step or a fix dated while the command ran.
+function stepsInCommits() {
+  const found = new Map(); // call → the records it wrote, { project, folder, sure }
+  if (!calls.length) return found;
+  const since = new Date(Math.floor(calls[0].from / 1000) * 1000).toISOString();
+  for (const project of projects.filter((p) => p.record === p)) {
+    const folders = project.folders.filter((f) => fs.existsSync(f));
+    if (!folders.length) continue;
+    const ask = (...a) => git(folders[0], ...a) || '';
+    const log = ask('log', '--no-show-signature', '--no-merges', '--branches', '--remotes', `--since=${since}`, '--format=%H %ct %s', '--', 'documentation/iterations', 'documentation/fixes');
+    for (const [, hash, at, subject] of log.split('\n').map((l) => l.match(/^(\w+) (\d+) (.*)$/)).filter(Boolean)) {
+      if (!madeBy(session, { hash, subject, at: at * 1000 }, project.folders)) continue;
+      const added = ask('show', '--no-show-signature', '--no-color', '--no-ext-diff', '--format=', '--unified=0', hash, '--', 'documentation/iterations', 'documentation/fixes');
+      // The copy of the record that holds the commit; the main one once it is merged.
+      const folder = folders.find((f) => hasRecord(f) && git(f, 'merge-base', '--is-ancestor', hash, 'HEAD') !== null) || folders[0];
+      for (const [, when] of added.matchAll(/^\+- (\d{4}-\S+) · /gm)) {
+        const t = Date.parse(when); // whole seconds
+        for (const call of calls) if (t >= Math.floor(call.from / 1000) * 1000 && t <= call.to) found.set(call, [...(found.get(call) || []), { project, folder, sure: true }]);
+      }
+    }
   }
-  const notes = [
-    ...wrote.filter((w) => w.project.record === w.project && inside(w.file, 'documentation')),
-    ...call.records.flatMap((folder) => (inside(folder, NOWHERE)
-      // The text does not tell where: the record that changed meanwhile.
-      ? projects.filter((p) => p.record === p).flatMap((project) => project.folders.filter((f) => hasRecord(f) && recordTouched(call, f)).map((f) => ({ project, folder: f })))
-      : locate({ path: folder }))).filter((w) => w.project.record === w.project),
-  ];
-  // A command that changes files and records them in one go counts as recorded.
-  for (const { project, folder } of notes) {
-    if (call.failed && !recordTouched(call, folder)) continue;
-    recorded.set(project, { folder, at: call.to });
-    for (const p of projects) if (p.record === project) pending.get(p).clear();
+  return found;
+}
+
+const pending = new Map(projects.map((p) => [p, new Set()]));
+const recorded = new Map(); // project with a record → folder of the copy this session wrote last, and when
+const waits = () => [...pending.values()].some((files) => files.size);
+readCalls(new Map());
+if (waits()) { // only then is git worth asking
+  for (const files of pending.values()) files.clear();
+  recorded.clear();
+  readCalls(stepsInCommits());
+}
+function readCalls(steps) {
+  for (const call of calls) {
+    const wrote = call.writes.flatMap((w) => locate(w).filter((x) => changedBy(call, w, x)));
+    for (const w of wrote) {
+      const { project, file } = w;
+      if (project.record === project && inside(file, 'documentation')) continue;
+      if (!isWork(w)) continue;
+      pending.get(project).add(file || '.');
+    }
+    const notes = [
+      ...wrote.filter((w) => w.project.record === w.project && inside(w.file, 'documentation')),
+      ...call.records.flatMap((folder) => (inside(folder, NOWHERE)
+        // The text does not tell where: the record that changed meanwhile.
+        ? projects.filter((p) => p.record === p).flatMap((project) => project.folders.filter((f) => hasRecord(f) && recordTouched(call, f)).map((f) => ({ project, folder: f })))
+        : locate({ path: folder }))).filter((w) => w.project.record === w.project),
+      ...(steps.get(call) || []),
+    ];
+    // A command that changes files and records them in one go counts as recorded.
+    for (const { project, folder, sure } of notes) {
+      if (call.failed && !sure && !recordTouched(call, folder)) continue;
+      recorded.set(project, { folder, at: call.to });
+      for (const p of projects) if (p.record === project) pending.get(p).clear();
+    }
   }
 }
 
@@ -157,22 +193,7 @@ for (const [project, files] of pending) {
     if (r.status > 1 && names.length > 1) return names.flatMap((n) => ignored([n])); // one in a submodule spoils the whole question
     return r.status === 0 ? r.stdout.split('\0') : [];
   };
-  for (const f of ignored([...files.keys()].filter((f) => f !== '.'))) files.delete(f);
-}
-
-// The text of a command does not always show that it records, for example when a script of the session's own calls
-// tracking.mjs. Git does: every commit of the file since it was written also adds a step or a fix dated after that.
-function recordedInCommits(project, file, from) {
-  if (file === '.') return false;
-  const since = Math.floor(from / 1000) * 1000; // steps and commits are dated in whole seconds
-  const folders = project.folders.filter((f) => fs.existsSync(f));
-  if (!folders.length || folders.some((f) => git(f, 'status', '--porcelain', '--', `:(literal)${file}`) !== '')) return false;
-  const commits = git(folders[0], 'log', '--no-show-signature', '--branches', '--remotes', `--since=${new Date(since).toISOString()}`, '--format=%H', '--', `:(literal)${file}`)?.split('\n').filter(Boolean);
-  return !!commits?.length && commits.every((c) => (git(folders[0], 'show', '--no-show-signature', '--no-color', '--no-ext-diff', '--format=', '--unified=0', c, '--', 'documentation/iterations', 'documentation/fixes') || '')
-    .split('\n').some((l) => Date.parse(l.match(/^\+- (\d{4}-\S+) · /)?.[1] || '') >= since));
-}
-for (const [project, files] of pending) {
-  if (project.record === project) for (const [f, from] of files) if (recordedInCommits(project, f, from)) files.delete(f);
+  for (const f of ignored([...files].filter((f) => f !== '.'))) files.delete(f);
 }
 
 // ---------- (b) uncommitted files newer than the record ----------
@@ -207,7 +228,7 @@ const skill = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '
 const requests = [];
 for (const owner of new Set(projects.map((p) => p.record).filter(Boolean))) {
   const { files, how } = owner === own ? newerThanRecord() : { files: [], how: '' };
-  const changed = [...new Set([...files, ...projects.filter((p) => p.record === owner).flatMap((p) => [...pending.get(p).keys()].map((f) => (p === owner ? f : `${p.name}:${f}`)))])];
+  const changed = [...new Set([...files, ...projects.filter((p) => p.record === owner).flatMap((p) => [...pending.get(p)].map((f) => (p === owner ? f : `${p.name}:${f}`)))])];
   // A record in another project may be half-written by another session; it concerns this one only after work on it.
   if (owner !== own && !changed.length && !recorded.has(owner)) continue;
   const used = recorded.get(owner)?.folder;
