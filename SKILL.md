@@ -13,7 +13,7 @@ metadata:
 
 You keep the **record** of the build: every iteration, step, small fix, decision, risk, challenge, bottleneck and proposal, written while the work happens and linked to the code it changed, so any session, agent or person can pick the project up from the files alone. The record has two authors: you write the prose; `scripts/tracking.mjs` writes ids, timestamps, the human's decisions and the compiled parts of the state report, and decides pass or fail.
 
-`T` below means `node <this skill's folder>/scripts/tracking.mjs`, run from the project root. It works on `./documentation` (`--dir` to change). Run `T` with no arguments for the full command list.
+`T` below means `node <this skill's folder>/scripts/tracking.mjs`, run from the project root. It works on `./documentation` (`--dir` to change). Run `T` with no arguments for the full command list. Call it directly or through a shell function in the same command, never from a script file of your own: the Stop hook reads the text of your commands and would ask again for a step that is already written.
 
 **Which folders are records.** Only a `documentation/` whose `README.md` carries the marker written by `T init` or `T upgrade` (or the v0.1 README that names this skill). Markers with the skill's former name, `noni-documentation-tracking`, are equally valid. Any other `documentation/` folder belongs to the project: leave it alone, and do not start a record there unless the human asks.
 
