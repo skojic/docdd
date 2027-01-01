@@ -34,15 +34,16 @@ function session(project = 'shop') {
       return out ? JSON.parse(out).reason : '';
     },
   };
+  fs.writeFileSync(path.join(p.top, 'record.sh'), '#!/bin/sh\nnode /s/docdd/scripts/tracking.mjs "$@"\n');
   git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'start');
   git(root, 'worktree', 'add', '-q', '-b', 'a', s.wt);
   s.call(0, `git worktree add -b a ${s.wt}`, false, root);
   return s;
 }
 // Writes a.js at 20, records at 40 and commits both at 60.
-function work(s, { edit = { file_path: path.join(s.wt, 'a.js') }, error } = {}) {
+function work(s, { edit = { file_path: path.join(s.wt, 'a.js') }, run = '../../record.sh step I001 "done"', error } = {}) {
   s.put(s.wt, 'a.js', 'one\n2\n3\n4\n5\n6\n7\n'); s.call(20, edit);
-  s.step(s.wt, 41); s.call(40, './record.sh', error);
+  s.step(s.wt, 41); s.call(40, run, error);
   s.commit(s.wt, 61); s.call(60, 'git add -A && git commit -q -m "work"');
 }
 
@@ -55,6 +56,10 @@ test('a step a script wrote counts once a commit of this session holds it', () =
   assert.equal(s.reason(), '', 'the script failed after recording');
   s = session(); work(s, { edit: 'npx prettier --write .' });
   assert.equal(s.reason(), '', 'a command on the whole folder');
+  for (const run of ['B=../..; $B/record.sh fix "x"', 'bash ../../record.sh fix "x"', 'cd ../.. && ./record.sh fix "x"', 'bash -c "../../record.sh fix x"']) {
+    s = session(); work(s, { run });
+    assert.equal(s.reason(), '', run);
+  }
 });
 
 test('a step a script wrote: what others do with the same file changes nothing', () => {
@@ -78,7 +83,7 @@ test('without such a step the hook still asks', () => {
   assert.match(s.reason(), /a\.js/, 'the step is in a commit of another session');
 
   s = session();
-  s.step(s.wt, 11); s.call(10, './record.sh');
+  s.step(s.wt, 11); s.call(10, '../../record.sh step I001 "done"');
   s.put(s.wt, 'a.js'); s.call(20, { file_path: path.join(s.wt, 'a.js') });
   s.commit(s.wt, 61); s.call(60, 'git add -A && git commit -q -m "work"');
   assert.match(s.reason(), /a\.js/, 'the step came before the work');
@@ -90,9 +95,21 @@ test('without such a step the hook still asks', () => {
 
   s = session();
   s.put(s.wt, 'a.js'); s.call(20, { file_path: path.join(s.wt, 'a.js') });
-  s.put(s.wt, 'documentation/note.md', `- ${s.iso(41)} · not a step\n`); s.call(40, './record.sh');
+  s.put(s.wt, 'documentation/note.md', `- ${s.iso(41)} · not a step\n`); s.call(40, '../../record.sh step I001 "done"');
   s.commit(s.wt, 61); s.call(60, 'git add -A && git commit -q -m "work"');
   assert.match(s.reason(), /a\.js/, 'a dated line outside iterations and fixes');
+});
+
+test('a step counts only for the command that ran the script', () => {
+  for (const run of ['npm test', 'cat ../../record.sh', 'node ../../gone.mjs']) {
+    const s = session(); work(s, { run });
+    assert.match(s.reason(), /a\.js/, `another session's step, taken into the commit: ${run}`);
+  }
+  const s = session();
+  s.call(40, '../../record.sh step I001 "done"'); s.step(s.wt, 41);
+  s.put(s.wt, 'a.js'); s.call(40.2, { file_path: path.join(s.wt, 'a.js') });
+  s.commit(s.wt, 61); s.call(60, 'git add -A && git commit -q -m "work"');
+  assert.match(s.reason(), /a\.js/, 'an edit that overlaps the script');
 });
 
 test('a step a script wrote: the record it went into is still checked', () => {

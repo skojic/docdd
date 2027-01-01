@@ -48,10 +48,11 @@ export const NOWHERE = '/unknown-folder'; // where a command is after `cd` to a 
 //   worktrees  git worktrees it adds, { path, from }
 //   records    folders in which it wrote a docdd record with tracking.mjs; NOWHERE when the text does not tell
 //   commits    commits it makes, { folder, subject }; the subject is '' when the text does not tell
+//   runs       script files it runs, by their path
 export function shellWrites(command, start, known = []) {
   const { parts, bodies } = parse(command);
   let cwd = start;
-  const writes = [], worktrees = [], records = [], commits = [];
+  const writes = [], worktrees = [], records = [], commits = [], runs = [];
   // Shell functions that wrap tracking.mjs, named or in a variable: `t() { node $T "$@"; }`
   const held = [...command.matchAll(/\b(\w+)=["']?[^\s;"']*tracking\.mjs/g)].map((m) => m[1]);
   const wraps = (body) => /tracking\.mjs/.test(body) || held.some((v) => new RegExp(`\\$\\{?${v}\\b`).test(body));
@@ -122,6 +123,10 @@ export function shellWrites(command, start, known = []) {
       continue;
     }
 
+    // `./record.sh step ...`, `bash record.sh`, `. record.sh`
+    const ran = /^(?:bash|sh|zsh|source|\.)$/.test(name) || SCRIPT.test(tool) ? args[0] : name;
+    if (ran && (ran !== name || values(ran)[0]?.includes('/'))) runs.push(...at(ran).filter((t) => !t.cut && !t.prefix && !t.path.startsWith(NOWHERE)).map((t) => t.path));
+
     if (tool === 'git') {
       const here = cwd;
       let g = rest;
@@ -160,7 +165,7 @@ export function shellWrites(command, start, known = []) {
       const inner = tool === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : bodies[tokens.find((t) => /^HEREDOC\d+$/.test(t.word || ''))?.word.slice(7)];
       if (inner && inner.length < command.length) {
         const r = shellWrites(inner, cwd, [...vars]);
-        writes.push(...r.writes); worktrees.push(...r.worktrees); records.push(...r.records); commits.push(...r.commits);
+        writes.push(...r.writes); worktrees.push(...r.worktrees); records.push(...r.records); commits.push(...r.commits); runs.push(...r.runs);
       }
     } else if (SCRIPT.test(tool)) {
       // An inline script that writes may touch the files it names: a path, or a bare name it opens or assigns.
@@ -168,7 +173,7 @@ export function shellWrites(command, start, known = []) {
       if (SCRIPT_WRITES.test(inline)) for (const m of inline.matchAll(/["'`]([^"'`\s]*\/[^"'`\n]*)["'`]|(?:[\w.]=|\w\()\s*["'`]([\w.-]+\.\w{1,5})["'`]/g)) if (!(m[1] || m[2]).includes('://')) add(m[1] || m[2], true);
     }
   }
-  return { writes, worktrees, records, commits };
+  return { writes, worktrees, records, commits, runs };
 }
 
 // ---------- transcript ----------
@@ -186,7 +191,7 @@ function transcripts(file) {
   return texts.join('\n');
 }
 
-// The session's calls in time order: { writes, records, commits, made, from, to }. records are folders; made
+// The session's calls in time order: { writes, records, commits, runs, made, from, to }. records are folders; made
 // holds the hashes git printed for new commits: `[main 1a2b3c4] subject`.
 export function sessionCalls(transcript, startCwd) {
   const calls = [];
@@ -213,13 +218,14 @@ export function sessionCalls(transcript, startCwd) {
       const command = typeof c.input?.command === 'string' ? c.input.command : '';
       const file = FILE_TOOLS.has(c.name) ? c.input?.file_path || c.input?.notebook_path : '';
       if (!file && !command) continue;
-      const call = { file: !!file, from: time, to: time, failed: false, writes: [], records: [], commits: [], made: [] };
+      const call = { file: !!file, from: time, to: time, failed: false, writes: [], records: [], commits: [], runs: [], made: [] };
       if (file) call.writes.push({ path: path.resolve(cwd, file) });
       else {
-        let shell = { writes: [], worktrees: [], records: [], commits: [] };
+        let shell = { writes: [], worktrees: [], records: [], commits: [], runs: [] };
         try { shell = shellWrites(command, cwd); } catch { /* a command it cannot read must not stop the hook */ }
         call.writes = shell.writes;
         call.records = shell.records.map(real);
+        call.runs = shell.runs;
         call.commits = shell.commits.map((x) => ({ ...x, folder: real(x.folder) }));
         worktrees.push(...shell.worktrees.map((w) => ({ path: real(w.path), from: real(w.from) })));
       }

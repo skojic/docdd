@@ -7,7 +7,7 @@
 //      wrote the record that owns that project: its own documentation/, else the one of its group.
 // (c) starts from the session's own calls (session.mjs), so it holds after commits, merges and in git
 // worktrees; a path from a shell command counts only when the file really changed since the command began. A step
-// counts however it was written, once a commit of this session holds it.
+// written by a script of the session's own counts once a commit of this session holds it.
 // It may ask when there was nothing worth recording; the answer is then one step saying so.
 // Projects without a record of their own or of a group, and documentation/ folders without the marker, are
 // left alone. Returns early when stop_hook_active is set, so it never loops.
@@ -125,12 +125,22 @@ const tracked = (folder, file) => !!(fs.existsSync(folder) && git(folder, 'ls-fi
 const isWork = ({ project, folder, file }) => path.basename(file) !== '.DS_Store'
   && ((!isIgnoredPath(file) && !LOCAL.test(path.basename(file))) || tracked(folder, file) || tracked(project.folders[0], file));
 
-// The text of a command does not always show that it records, for example when a script of the session's own calls
-// tracking.mjs. Git does: a commit this session made adds a step or a fix dated while the command ran.
+// A command may record through a script of the session's own that calls tracking.mjs; its text does not show what
+// was recorded, or where. Git does: a commit this session made adds a step or a fix dated while that command ran.
+const callsDocdd = new Map();
+function runsDocdd(file) {
+  if (!callsDocdd.has(file)) {
+    let text = '';
+    try { if (fs.statSync(file).size < 1e6) text = fs.readFileSync(file, 'utf8'); } catch { /* gone: nothing known */ }
+    callsDocdd.set(file, /\btracking\.mjs\b/.test(text));
+  }
+  return callsDocdd.get(file);
+}
 function stepsInCommits() {
   const found = new Map(); // call → the records it wrote, { project, folder, sure }
-  if (!calls.length) return found;
-  const since = new Date(Math.floor(calls[0].from / 1000) * 1000).toISOString();
+  const scripted = calls.filter((c) => c.runs.some(runsDocdd));
+  if (!scripted.length) return found;
+  const since = new Date(Math.floor(scripted[0].from / 1000) * 1000).toISOString();
   for (const project of projects.filter((p) => p.record === p)) {
     const folders = project.folders.filter((f) => fs.existsSync(f));
     if (!folders.length) continue;
@@ -143,7 +153,7 @@ function stepsInCommits() {
       const folder = folders.find((f) => hasRecord(f) && git(f, 'merge-base', '--is-ancestor', hash, 'HEAD') !== null) || folders[0];
       for (const [, when] of added.matchAll(/^\+- (\d{4}-\S+) · /gm)) {
         const t = Date.parse(when); // whole seconds
-        for (const call of calls) if (t >= Math.floor(call.from / 1000) * 1000 && t <= call.to) found.set(call, [...(found.get(call) || []), { project, folder, sure: true }]);
+        for (const call of scripted) if (t >= Math.floor(call.from / 1000) * 1000 && t <= call.to) found.set(call, [...(found.get(call) || []), { project, folder, sure: true }]);
       }
     }
   }
